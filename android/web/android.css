@@ -1,0 +1,31 @@
+body[data-mobile] { width:100%; height:100dvh; }
+body[data-mobile] main { width:100%; min-width:0; }
+body[data-mobile] .sidebar {
+  position:fixed; inset:0 auto 0 0; z-index:10; width:min(85vw,320px);
+  display:none; box-shadow:12px 0 28px #0005;
+}
+body[data-mobile].drawer-open .sidebar { display:flex; }
+body[data-mobile] .mobile-drawer-toggle { flex:none; width:40px; height:40px; padding:0; }
+body[data-mobile].drawer-open .mobile-drawer-toggle { position:fixed; top:8px; left:calc(min(85vw,320px) + 6px); z-index:11; background:var(--surface); }
+body[data-mobile] main > header { gap:8px; padding:8px; align-items:center; }
+body[data-mobile] main > header h1 { font-size:14px; }
+body[data-mobile] .header-actions { margin-left:auto; gap:4px; }
+body[data-mobile] #mark-finished, body[data-mobile] #conversation-note { display:none; }
+body[data-mobile] #timeline, body[data-mobile] .compose-area { padding-left:10px; padding-right:10px; }
+body[data-mobile] #pinned-messages, body[data-mobile] #requests, body[data-mobile] #error { margin-left:8px; margin-right:8px; }
+body[data-mobile] .message.userMessage { max-width:96%; }
+body[data-mobile] .composer-bottom { align-items:flex-end; gap:4px; }
+body[data-mobile] .composer-bottom .controls { flex:1; }
+body[data-mobile] .controls select { max-width:108px; min-height:34px; }
+body[data-mobile] #send-time { min-height:36px; }
+body[data-mobile] #send { width:40px; height:40px; }
+body[data-mobile] #prompt, body[data-mobile] input, body[data-mobile] textarea { font-size:16px; }
+body[data-mobile] #attach-images, body[data-mobile] .composer-caption,
+body[data-mobile] #clone-conversation, body[data-mobile] #archive-conversation,
+body[data-mobile] #recover-edit-drafts, body[data-mobile] .edit-message,
+body[data-mobile] .open-changed-file,
+body[data-mobile]:not(.server-scheduling) #send-time { display:none; }
+body[data-mobile] .edit-message + .message-pin,
+body[data-mobile] .thread .pin-button, body[data-mobile] .message-pin { opacity:1; }
+body[data-mobile] .thread { min-height:42px; }
+body[data-mobile] dialog { max-height:90dvh; padding:16px; overflow:auto; }

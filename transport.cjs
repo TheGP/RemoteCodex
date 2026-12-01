@@ -78,12 +78,21 @@ class CodexConnection extends EventEmitter {
   get session() { return this.child; }
 
   async connect(options, schedulerMcp = null) {
+    return this.open(options, schedulerMcp, false);
+  }
+
+  async connectLocalProxy(options) {
+    return this.open({ ...options, mode: 'local' }, null, true);
+  }
+
+  async open(options, schedulerMcp, localProxy) {
     options = connectionOptions(options);
     this.disconnect();
     let command, args, env, cwd;
     if (options.mode === 'local') {
       ({ command, args, env } = localLaunch(options));
       cwd = options.localCwd;
+      if (localProxy) args.splice(-2, 2, 'proxy');
       if (schedulerMcp) {
         args.push('-c', `mcp_servers.remote_codex_scheduler.url=${JSON.stringify(schedulerMcp.url)}`, '-c', 'mcp_servers.remote_codex_scheduler.bearer_token_env_var="REMOTE_CODEX_SCHEDULER_TOKEN"');
         env.REMOTE_CODEX_SCHEDULER_TOKEN = schedulerMcp.token;
@@ -153,7 +162,7 @@ class CodexConnection extends EventEmitter {
       }
     };
     try {
-      if (options.mode === 'ssh' && options.sharedServer) {
+      if (localProxy || options.mode === 'ssh' && options.sharedServer) {
         const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
         const socket = new WebSocket('ws://localhost/', { createConnection: () => stream, handshakeTimeout: 15000, perMessageDeflate: false });
         this.socket = socket;

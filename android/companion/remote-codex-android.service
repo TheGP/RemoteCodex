@@ -1,0 +1,17 @@
+[Unit]
+Description=Remote Codex Android companion and shared schedule worker
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/.local/share/remote-codex-android/app
+RuntimeDirectory=remote-codex-android
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/codex app-server daemon start
+ExecStart=/usr/local/bin/node android/companion/server.cjs %h/.config/remote-codex-android/config.json %t/remote-codex-android/control.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

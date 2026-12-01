@@ -1,0 +1,149 @@
+package com.thegp.remotecodex
+
+import android.content.Context
+import android.util.Base64
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.OutputStream
+import java.security.KeyStore
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+
+internal const val maxRequestBytes = 1024 * 1024
+private const val maxResponseBytes = 16 * 1024 * 1024
+
+internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String) {
+    fun validate() {
+        require(host.matches(Regex("[A-Za-z0-9_.:\\[\\]-]{1,253}")) && !host.startsWith("-")) { "Enter the server hostname or IP." }
+        require(user.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"))) { "Enter the SSH username." }
+        require(port in 1..65535) { "Enter an SSH port from 1 to 65535." }
+        require(fingerprint.matches(Regex("SHA256:[A-Za-z0-9+/]{43}"))) { "Enter the server's trusted SHA256 fingerprint." }
+    }
+}
+
+internal class PairingKey(context: Context) {
+    private val prefs = context.getSharedPreferences("ssh-identity", Context.MODE_PRIVATE)
+    private val alias = "remote-codex-ssh"
+    private val crypto by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+
+    private fun encryptionKey(): SecretKey {
+        val existing = crypto.getKey(alias, null) as? SecretKey
+        if (existing != null) return existing
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generateKey()
+        }
+    }
+
+    fun publicKey(): String {
+        prefs.getString("public", null)?.let { return it }
+        val pair = KeyPair.genKeyPair(JSch(), KeyPair.RSA, 3072)
+        try {
+            val raw = ByteArrayOutputStream().also { pair.writePrivateKey(it) }.toByteArray()
+            val public = ByteArrayOutputStream().also { pair.writePublicKey(it, "remote-codex-android") }.toString("US-ASCII").trim()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, encryptionKey())
+            val encrypted = try { cipher.doFinal(raw) } finally { raw.fill(0) }
+            check(prefs.edit().putString("public", public).putString("sealed", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP)).commit()) { "Could not save the phone's SSH key." }
+            return public
+        } finally { pair.dispose() }
+    }
+
+    fun configure(client: JSch) {
+        publicKey()
+        val sealed = Base64.decode(prefs.getString("sealed", null) ?: error("Missing phone SSH key."), Base64.NO_WRAP)
+        val iv = Base64.decode(prefs.getString("iv", null) ?: error("Missing phone SSH key metadata."), Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, iv))
+        val raw = cipher.doFinal(sealed)
+        try { client.addIdentity("Remote Codex Android", raw, null, null) }
+        finally { raw.fill(0) }
+    }
+}
+
+internal class SshTransport(profile: Profile, identity: PairingKey) {
+    private val client = JSch()
+    private val session: Session
+    private var channel: ChannelExec? = null
+    private var output: OutputStream? = null
+
+    init {
+        profile.validate()
+        client.hostKeyRepository = object : HostKeyRepository {
+            override fun check(host: String, key: ByteArray): Int {
+                val hash = MessageDigest.getInstance("SHA-256").digest(key)
+                val actual = "SHA256:" + Base64.encodeToString(hash, Base64.NO_WRAP or Base64.NO_PADDING)
+                return if (MessageDigest.isEqual(actual.toByteArray(), profile.fingerprint.toByteArray())) HostKeyRepository.OK else HostKeyRepository.CHANGED
+            }
+            override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+            override fun remove(host: String?, type: String?) = Unit
+            override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+            override fun getKnownHostsRepositoryID(): String = "Pinned Remote Codex server"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
+        identity.configure(client)
+        session = client.getSession(profile.user, profile.host.removeSurrounding("[", "]"), profile.port)
+        session.setConfig("StrictHostKeyChecking", "yes")
+        session.setConfig("PreferredAuthentications", "publickey")
+        session.serverAliveInterval = 15000
+        session.serverAliveCountMax = 2
+    }
+
+    fun open(onLine: (String) -> Unit, onClosed: () -> Unit) {
+        session.connect(12000)
+        val exec = session.openChannel("exec") as ChannelExec
+        channel = exec
+        exec.setPty(false)
+        exec.setCommand("remote-codex-android")
+        val input = BufferedInputStream(exec.inputStream)
+        output = exec.outputStream
+        exec.connect(12000)
+        Thread({
+            try {
+                val line = ByteArrayOutputStream()
+                while (true) {
+                    val byte = input.read()
+                    if (byte == -1) throw EOFException()
+                    if (byte == 10) {
+                        onLine(line.toString("UTF-8"))
+                        line.reset()
+                    } else {
+                        check(line.size() < maxResponseBytes) { "Mobile server response exceeds its limit." }
+                        line.write(byte)
+                    }
+                }
+            } catch (_: Exception) {
+                onClosed()
+            } finally { input.close() }
+        }, "remote-codex-ssh-reader").apply { isDaemon = true }.start()
+    }
+
+    fun send(line: String) {
+        require(!line.contains('\n') && line.toByteArray().size <= maxRequestBytes) { "The mobile request is too large." }
+        val stream = output ?: error("The SSH connection is closed.")
+        stream.write((line + "\n").toByteArray())
+        stream.flush()
+    }
+
+    fun close() {
+        channel?.disconnect()
+        session.disconnect()
+        client.removeAllIdentity()
+    }
+}

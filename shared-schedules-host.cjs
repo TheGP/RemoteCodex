@@ -23,10 +23,26 @@ class SharedScheduleDatabase {
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, machine TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL, run_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS due_tasks ON tasks(machine,thread_id,status,run_at);
       CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT, expires_at INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);
     this.state = new StateDatabase(this.db);
   }
   close() { this.db.close(); }
+  getRunner(machine) {
+    scope(machine, 'server-runner');
+    return this.db.prepare('SELECT owner FROM server_schedule_runners WHERE machine=?').get(machine)?.owner ?? null;
+  }
+  registerRunner(machine, owner) {
+    scope(machine, 'server-runner');
+    if (!validId(owner)) throw new Error('Invalid schedule runner identity.');
+    this.db.prepare('INSERT OR IGNORE INTO server_schedule_runners VALUES(?,?)').run(machine, owner);
+    if (this.getRunner(machine) !== owner) throw new Error('This profile already has a different server schedule runner.');
+  }
+  unregisterRunner(machine, owner) {
+    scope(machine, 'server-runner');
+    if (!validId(owner)) throw new Error('Invalid schedule runner identity.');
+    this.db.prepare('DELETE FROM server_schedule_runners WHERE machine=? AND owner=?').run(machine, owner);
+  }
   get(id) { const row = this.db.prepare('SELECT payload FROM tasks WHERE id=? UNION ALL SELECT payload FROM tombstones WHERE id=? LIMIT 1').get(id, id); return row ? JSON.parse(row.payload) : null; }
   put(task, now) {
     const { message, ...summary } = task;
@@ -91,7 +107,11 @@ class SharedScheduleDatabase {
       }
       return { directory, bytes, complete, measuredAt: new Date(now).toISOString() };
     }
-    if (method === 'list') return this.db.prepare("SELECT summary FROM tasks ORDER BY CASE WHEN status IN ('sent','cancelled') THEN 1 ELSE 0 END,run_at LIMIT 2000").all().map(row => JSON.parse(row.summary));
+    if (method === 'list') {
+      if (args.machine !== undefined) scope(args.machine, 'schedule-list');
+      return this.db.prepare("SELECT summary FROM tasks WHERE (? IS NULL OR machine=?) ORDER BY CASE WHEN status IN ('sent','cancelled') THEN 1 ELSE 0 END,run_at LIMIT 2000")
+        .all(args.machine ?? null, args.machine ?? null).map(row => JSON.parse(row.summary));
+    }
     if (method === 'create' || method === 'import') {
       const memory = new ScheduleStore(null);
       let task;
@@ -152,6 +172,8 @@ class SharedScheduleDatabase {
       return this.put({ ...task, status: 'cancelled', message: null }, now);
     }
     if (method === 'claim') {
+      const runner = this.getRunner(task.machine);
+      if (runner && runner !== owner) return null;
       if (task.status !== 'pending' || Date.parse(task.runAt) > now || this.db.prepare('SELECT 1 FROM leases WHERE resource=?').get(resource)) return null;
       if (this.db.prepare("SELECT 1 FROM tasks WHERE machine=? AND thread_id=? AND (status='unconfirmed' OR json_extract(payload,'$.active')=1)").get(task.machine, task.threadId)) return null;
       const earliest = this.db.prepare("SELECT id FROM tasks WHERE machine=? AND thread_id=? AND status='pending' AND run_at<=? ORDER BY run_at,id LIMIT 1").get(task.machine, task.threadId, now);
