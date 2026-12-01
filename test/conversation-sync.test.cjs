@@ -60,6 +60,22 @@ test('conversation markers synchronize both ways and stay scoped to their machin
   assert.equal(a.sync.pending(), false); assert.equal(b.sync.pending(), false);
 });
 
+test('shared bookmark writes validate order while accepting legacy bookmarks and deletions', t => {
+  const { a } = fixture(t);
+  const id = JSON.stringify(['chat', 'item']);
+  const bookmark = { itemId: 'item', turnId: 'turn', preview: 'Bookmark' };
+  const save = (value, opId) => a.database.request('state-push', { operations: [operation('messagePin', id, value, opId)] }, 'computer-a').result[0];
+  const first = save(bookmark, 'legacy');
+  assert.deepEqual(first.current.value, bookmark);
+  for (const pinOrder of [null, '10', -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => save({ ...bookmark, pinOrder }, 'invalid'), /Invalid synced bookmark order/);
+  }
+  const latest = save({ ...bookmark, pinOrder: Number.MAX_SAFE_INTEGER }, 'max');
+  assert.equal(latest.revision, first.revision + 1);
+  assert.equal(latest.current.value.pinOrder, Number.MAX_SAFE_INTEGER);
+  assert.equal(save(null, 'unpin').current.value, null);
+});
+
 test('replayed sync mutations return their original receipt without overwriting a newer value', t => {
   const { a, b } = fixture(t);
   const original = operation('pin', 'chat-a', true, 'stable-operation');

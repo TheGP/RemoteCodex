@@ -46,6 +46,16 @@ test('invalid preferences and failed writes leave saved settings unchanged', t =
   assert.equal(new PreferencesStore(file).read().theme, 'dark');
 });
 
+test('the history upload interval is saved locally and accepts only Immediate or 10 minutes', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  for (const historySyncMinutes of [0, 10]) {
+    store.update({ historySyncMinutes });
+    assert.equal(new PreferencesStore(file).read().historySyncMinutes, historySyncMinutes);
+  }
+  for (const historySyncMinutes of [5, -1, 20, '10', null]) assert.throws(() => store.update({ historySyncMinutes }), /history sync interval/);
+  assert.equal(store.read().historySyncMinutes, 10);
+});
+
 test('file opener preferences persist without changing connection or other preferences', t => {
   const file = fixture(t); const store = new PreferencesStore(file);
   store.update({ theme: 'purple', startupProject: { machine: 'access:local', projectId: 'rapidcode' } });
@@ -209,7 +219,12 @@ test('message pins survive restart, remain separate per chat and machine, and pr
   assert.equal(saved.messagePins['access:local']['another-chat'][0].preview, 'Other chat');
   assert.equal(saved.theme, 'purple');
   store.update({ messagePin: { ...pin, preview: 'Updated reply' } });
-  assert.equal(store.read().messagePins['access:local'].chat.length, 2);
+  const updated = store.read().messagePins['access:local'].chat;
+  assert.deepEqual(updated.map(value => value.itemId), ['reply', 'question']);
+  assert.equal(updated[0].preview, 'Updated reply');
+  assert.ok(updated[0].pinId && updated[0].pinId === saved.messagePins['access:local'].chat[0].pinId);
+  store.update({ messagePin: pin }, { fromSync: true });
+  assert.deepEqual(store.read().messagePins['access:local'].chat, saved.messagePins['access:local'].chat);
   store.update({ messagePin: { machine: pin.machine, threadId: pin.threadId, itemId: pin.itemId, pinned: false } });
   assert.deepEqual(store.read().messagePins['access:local'].chat.map(value => value.itemId), ['question']);
   store.update({ messagePin: { ...pin, itemId: 'question', pinned: false } });
@@ -221,7 +236,7 @@ test('invalid pins, excess pins, and failed writes preserve saved message pins',
   const pin = { machine: 'access:local', threadId: 'chat', itemId: 'reply', turnId: 'turn', preview: 'Saved reply', pinned: true };
   store.update({ messagePin: pin });
   const saved = store.read();
-  for (const value of [null, { ...pin, machine: '__proto__' }, { ...pin, threadId: '__proto__' }, { ...pin, itemId: '' }, { ...pin, turnId: '' }, { ...pin, pinned: 'true' }, { ...pin, preview: 'x'.repeat(201) }]) assert.throws(() => store.update({ messagePin: value }));
+  for (const value of [null, { ...pin, machine: '__proto__' }, { ...pin, threadId: '__proto__' }, { ...pin, itemId: '' }, { ...pin, turnId: '' }, { ...pin, pinned: 'true' }, { ...pin, preview: 'x'.repeat(201) }, { ...pin, pinId: null }]) assert.throws(() => store.update({ messagePin: value }));
   assert.deepEqual(store.read(), saved);
   for (let index = 1; index < 50; index++) store.update({ messagePin: { ...pin, itemId: 'reply-' + index } });
   assert.throws(() => store.update({ messagePin: { ...pin, itemId: 'extra' } }), /50 messages/);
@@ -231,6 +246,37 @@ test('invalid pins, excess pins, and failed writes preserve saved message pins',
   assert.equal(new PreferencesStore(file).read().messagePins['access:local'].chat.length, 50);
   fs.writeFileSync(file, JSON.stringify({ ...saved, messagePins: { 'access:local': { chat: [{ itemId: 'bad' }] } } }));
   assert.throws(() => store.read(), /Invalid saved message pins/);
+  const bookmark = saved.messagePins[pin.machine][pin.threadId][0];
+  saved.messagePins[pin.machine][pin.threadId].push(bookmark);
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.throws(() => store.read(), /Invalid saved message pins/);
+});
+
+test('synced bookmarks keep their saved order when received out of order', t => {
+  const store = new PreferencesStore(fixture(t));
+  const pin = { machine: 'access:local', threadId: 'chat', turnId: 'turn', preview: 'Saved reply', pinned: true };
+  for (const pinOrder of [20, 10, 30]) store.update({ messagePin: { ...pin, itemId: String(pinOrder), pinOrder } }, { fromSync: true });
+  store.update({ messagePin: { ...pin, itemId: '10', preview: 'Updated preview' } }, { fromSync: true });
+  assert.deepEqual(store.read().messagePins['access:local'].chat.map(pin => pin.pinOrder), [10, 20, 30]);
+  const sync = (itemId, pinOrder) => store.update({ messagePin: { ...pin, itemId, pinOrder } }, { fromSync: true });
+  sync('legacy-newest');
+  sync('15', 15);
+  sync('30', 30);
+  assert.deepEqual(store.read().messagePins['access:local'].chat.map(pin => pin.itemId), ['10', '15', '20', '30', 'legacy-newest']);
+  store.update({ messagePin: { ...pin, itemId: 'local-newest' } });
+  assert.deepEqual(store.read().messagePins['access:local'].chat.slice(-2).map(pin => pin.itemId), ['legacy-newest', 'local-newest']);
+});
+
+test('bookmark ranks at the safe integer limit leave preferences readable', t => {
+  const file = fixture(t), store = new PreferencesStore(file);
+  const pin = { machine: 'access:local', threadId: 'chat', itemId: 'original', turnId: 'turn', preview: 'Saved reply', pinned: true };
+  store.update({ messagePin: { ...pin, pinOrder: Number.MAX_SAFE_INTEGER } }, { fromSync: true });
+  store.update({ messagePin: { ...pin, itemId: 'newest' } });
+  const saved = store.read();
+  assert.deepEqual(saved.messagePins[pin.machine].chat.map(entry => [entry.itemId, entry.pinOrder]), [['original', Number.MAX_SAFE_INTEGER], ['newest', Number.MAX_SAFE_INTEGER]]);
+  saved.messagePins[pin.machine].chat[1].pinOrder++;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.deepEqual(store.read().messagePins[pin.machine].chat.map(entry => [entry.itemId, entry.pinOrder]), [['original', Number.MAX_SAFE_INTEGER], ['newest', undefined]]);
 });
 
 

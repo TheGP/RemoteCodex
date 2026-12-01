@@ -109,6 +109,92 @@ test('one compressed stream round trips across multiple bounded blob chunks', as
   assert.equal(decode(fs.readFileSync(imported.path))[1].payload.message, text);
 });
 
+test('a first export packs independent gzip blocks into a few transfer chunks', async t => {
+  const f = fixture(t), cache = {};
+  const rows = Array.from({ length: 18 }, (_, i) => user(i + 1, randomBytes(256 * 1024).toString('base64')));
+  const thread = f.create(rows);
+  const manifest = await exportCodexHistory({ thread, home: f.home, cache, keepBlob: f.keepBlob, readBlob: f.readBlob });
+  assert.equal(manifest.chunks.length, 2);
+  assert.equal(manifest.chunks[0].bytes, 4 * 1024 * 1024);
+  assert.equal(cache.snapshot.blocks.length, rows.length);
+  assert.deepEqual(f.portable(manifest), fs.readFileSync(thread.path));
+});
+
+test('history export appends small blocks, reuses verified blocks before an edit, and recovers a missing cached blob', async t => {
+  const f = fixture(t), first = user(1, 'a'.repeat(300 * 1024)), second = user(2, 'b'.repeat(300 * 1024));
+  const thread = f.create([first, second]), cache = {}, writes = [];
+  const exportThread = () => exportCodexHistory({ thread, home: f.home, cache,
+    readBlob: async id => {
+      if (!f.blobs.has(id)) throw Object.assign(new Error('Missing cached blob'), { code: 'ENOENT' });
+      return f.readBlob(id);
+    },
+    keepBlob: data => { const hash = f.keepBlob(data); writes.push(hash); return hash; }
+  });
+  const original = await exportThread();
+  assert.equal(original.chunks.length, 1);
+  const firstBlock = cache.snapshot.blocks[0];
+  const firstMember = f.blobs.get(original.chunks[0].hash).subarray(0, firstBlock.bytes);
+  assert.ok(gunzipSync(firstMember).length <= 512 * 1024);
+  const appended = assistant(3);
+  fs.appendFileSync(thread.path, encode([appended])); writes.length = 0;
+  const extended = await exportThread();
+  assert.deepEqual(extended.chunks.slice(0, -1), original.chunks);
+  assert.deepEqual(writes, [extended.chunks.at(-1).hash]);
+  assert.deepEqual(decode(f.portable(extended)).slice(1), [first, second, appended]);
+  assert.equal(await extendsCodexHistory({ manifest: extended, base: original, readBlob: f.readBlob }), true);
+
+  const edited = user(2, 'c'.repeat(300 * 1024));
+  f.write([f.meta(thread.id), first, edited, appended]); writes.length = 0;
+  const rewritten = await exportThread();
+  assert.equal(cache.snapshot.blocks[0], firstBlock);
+  assert.deepEqual(f.blobs.get(rewritten.chunks[0].hash).subarray(0, firstBlock.bytes), firstMember);
+  assert.deepEqual(decode(f.portable(rewritten)).slice(1), [first, edited, appended]);
+  f.blobs.delete(rewritten.chunks[0].hash);
+  const recovered = await exportThread();
+  assert.equal(recovered.digest, rewritten.digest);
+  assert.equal(checksum(f.portable(recovered)), recovered.digest);
+});
+
+test('repacking at the legacy chunk limit preserves the existing uploaded prefix', async t => {
+  const f = fixture(t), thread = f.create([user(1, randomBytes(128 * 1024).toString('base64'))]), cache = {};
+  const exportThread = () => exportCodexHistory({ thread, home: f.home, cache, readBlob: f.readBlob, keepBlob: f.keepBlob });
+  let previous = await exportThread();
+  for (let index = 2; index <= 128; index++) {
+    fs.appendFileSync(thread.path, encode([user(index, 'Message ' + index)]));
+    previous = await exportThread();
+  }
+  assert.equal(previous.chunks.length, 128);
+  fs.appendFileSync(thread.path, encode([user(129, 'Message 129')]));
+  const manifest = await exportThread();
+  assert.equal(manifest.chunks.length, 128);
+  const known = new Set(previous.chunks.map(chunk => chunk.hash));
+  const uploads = manifest.chunks.filter(chunk => !known.has(chunk.hash));
+  assert.equal(uploads.length, 1);
+  assert.ok(uploads[0].bytes < 1024);
+  assert.deepEqual(manifest.chunks[0], previous.chunks[0]);
+  assert.deepEqual(f.portable(manifest), fs.readFileSync(thread.path));
+  fs.appendFileSync(thread.path, encode([assistant(130)]));
+  const extended = await exportThread();
+  assert.deepEqual(extended.chunks[0], manifest.chunks[0]);
+  assert.deepEqual(f.portable(extended), fs.readFileSync(thread.path));
+  assert.deepEqual(decode(fs.readFileSync((await f.importManifest(extended)).path)).slice(1), decode(f.portable(extended)).slice(1));
+});
+
+test('append optimization rereads attachment references that can change independently of the rollout', async t => {
+  const f = fixture(t), image = path.join(f.cwd, 'input.png'), cache = {};
+  fs.writeFileSync(image, png);
+  const thread = f.create([imageRow(1, image)]);
+  const exportThread = () => exportCodexHistory({ thread, home: f.home, cache, readBlob: f.readBlob, keepBlob: f.keepBlob });
+  const before = await exportThread();
+  const updatedImage = Buffer.concat([png, Buffer.from('replacement bytes')]);
+  fs.writeFileSync(image, updatedImage);
+  fs.appendFileSync(thread.path, encode([assistant(2)]));
+  const after = await exportThread();
+  assert.equal(after.attachments[0].hash, checksum(updatedImage));
+  assert.notEqual(after.attachments[0].hash, before.attachments[0].hash);
+  assert.equal(decode(f.portable(after))[1].payload.content[0].path, 'remote-codex-attachment:' + after.attachments[0].hash);
+});
+
 test('source history must have its own matching first metadata record inside the session roots', async t => {
   for (const kind of ['outside', 'escaping-symlink', 'mismatched-id', 'not-metadata', 'incomplete']) await t.test(kind, async t => {
     const f = fixture(t), thread = f.create();

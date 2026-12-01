@@ -124,18 +124,26 @@ test('sidebar search merges Codex message matches and provider title matches acr
   const titleMatch = { id: 'title-match', updatedAt: 30 };
   const messageMatch = { id: 'message-match', projectId: 'rapidcode', updatedAt: 20 };
   let hasHistorySearch = true;
+  let resumeHistory;
+  const historyPending = new Promise(resolve => { resumeHistory = resolve; });
   adapters.get('codex').call = async (method, params) => {
     assert.equal(params.searchTerm, table);
     assert.ok(!Object.hasOwn(params, 'projectId'));
     if (method === 'thread/list') return { data: [titleMatch], nextCursor: null };
     assert.equal(method, 'thread/search');
     if (!hasHistorySearch) throw new Error('Invalid request: unknown variant `thread/search`');
+    await historyPending;
     return params.cursor
       ? { data: [{ thread: messageMatch }], nextCursor: null }
       : { data: [{ thread: titleMatch }], nextCursor: 'more-history' };
   };
   const query = { limit: 1, searchTerm: table, sortKey: 'updated_at' };
-  const first = await pool.call('thread/list', query);
+  const previews = [];
+  const firstPage = pool.call('thread/list', query, undefined, { onSearchTitles: rows => previews.push(...rows.map(row => row.id)) });
+  await new Promise(setImmediate);
+  resumeHistory();
+  assert.deepEqual(previews.toSorted(), [agentId('sample', 'thread', 'same-chat'), 'title-match'].toSorted());
+  const first = await firstPage;
   const second = await pool.call('thread/list', { ...query, cursor: first.nextCursor });
   const third = await pool.call('thread/list', { ...query, cursor: second.nextCursor });
   assert.deepEqual([first, second, third].flatMap(page => page.data.map(thread => thread.id)),
@@ -533,6 +541,12 @@ test('synced Codex aliases route native calls and normalize replies and events w
   assert.equal(codex.calls.at(-1).params.threadId, 'native-current');
   assert.equal(result.thread.id, 'logical-chat');
   assert.equal(result.thread.turns[0].id, 'stable-turn'); assert.equal(result.thread.turns[0].items[0].id, 'stable-item');
+  for (const alias of ['native-current', 'native-retired']) {
+    const linked = await pool.call('thread/read', { threadId: alias });
+    assert.equal(codex.calls.at(-1).params.threadId, 'native-current');
+    assert.equal(linked.thread.id, 'logical-chat');
+    assert.equal(linked.requestedThreadId, alias);
+  }
   const history = await pool.call('thread/turns/list', { threadId: 'logical-chat' });
   assert.equal(codex.calls.at(-1).params.threadId, 'native-current');
   assert.equal(history.data[0].id, 'stable-turn'); assert.equal(history.data[0].items[0].id, 'stable-item');

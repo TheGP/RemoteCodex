@@ -3,7 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { ConversationSync } = require('./conversation-sync.cjs');
-const { stateKey, hash } = require('./sync-state.cjs');
+const { stateKey, hash, validMessagePinOrder } = require('./sync-state.cjs');
 const { agentTarget, agentId } = require('./agent-pool.cjs');
 const { HistoryManager } = require('./history-manager.cjs');
 
@@ -107,20 +107,22 @@ class ConversationState {
     this.history.observe(thread);
     return thread;
   }
-  threads(data, projectId, search = '') {
+  threads(data, projectId, search = '', { capture = true, includeShared = true } = {}) {
     const archived = new Set(this.preferences.read().archivedThreads?.[this.machine()] || []);
     data = data.filter(thread => !archived.has(thread.id));
     if (!this.shared.enabled) return data;
     this.sync.load();
     data = data.filter(thread => this.sync.state.entries[stateKey('thread', this.machine(), thread.id)]?.value !== null);
-    data = data.map(thread => this.captureThread(thread, archived));
+    if (capture) data = data.map(thread => this.captureThread(thread, archived));
+    if (!includeShared) return data;
     const ids = new Set(data.map(thread => thread.id));
+    const searchTerm = (search || '').toLowerCase();
     for (const { id, value } of this.sync.entries('thread', this.machine())) {
       if (ids.has(id) || archived.has(id)) continue;
+      if (searchTerm && !(value.name || value.preview).toLowerCase().includes(searchTerm)) continue;
       const binding = value.project && this.binding(value.project);
       const localProject = value.project ? binding?.nativeId || agentId(this.catalog('project', value.project)?.provider || value.provider, 'project', 'sync-project:' + value.project) : null;
       if (!(search && projectId === undefined) && (localProject || null) !== (projectId || null)) continue;
-      if (search && !(value.name || value.preview).toLowerCase().includes(search.toLowerCase())) continue;
       const local = this.history.record(id);
       data.push({ ...value, id, projectId: localProject, cwd: binding?.root || local?.workspace || (local?.nativeId ? this.options().localCwd : '') || '', sharedProject: value.project, needsFolder: Boolean(value.project && !binding), remoteOnly: !local?.nativeId, status: { type: 'notLoaded' } });
     }
@@ -226,7 +228,8 @@ class ConversationState {
       this.preferences.update({ finishedThread: { machine, threadId: id, finished: Boolean(value) } });
     } else if (kind === 'messagePin') {
       const [threadId, itemId] = JSON.parse(id);
-      this.preferences.update({ messagePin: { machine, threadId, itemId, ...(value || {}), pinned: Boolean(value) } });
+      const pinOrder = validMessagePinOrder(value?.pinOrder) ? value?.pinOrder : undefined;
+      this.preferences.update({ messagePin: { ...value, machine, threadId, itemId, pinOrder, pinned: Boolean(value) } }, { fromSync: true });
     } else if (kind === 'shortcuts' && value) this.saveShortcutOrder(value);
     else if (kind === 'unread' || kind === 'completion') {
       const markers = this.preferences.read().conversationStates?.[machine] || { unread: [], completions: {} };
@@ -283,12 +286,13 @@ class ConversationState {
     if (!move || isDeepStrictEqual(saved.shortcuts, move.value)) return saved;
     return { ...saved, shortcuts: move.value, shortcutMoveQueued: true };
   }
-  async tick() {
+  async tick({ uploadHistoryNow = false } = {}) {
     if (!this.shared.enabled) {
       this.activeNamespace = null;
       if (this.sync.canCapture()) this.sync.retryShortcutMove();
       return;
     }
+    if (uploadHistoryNow) this.history.requestSync();
     this.sync.load();
     for (const [machine, ids] of Object.entries(this.preferences.read().archivedThreads || {})) for (const id of ids) {
       const key = stateKey('thread', machine, id), pending = this.sync.state.pending.findLast(op => op.key === key);

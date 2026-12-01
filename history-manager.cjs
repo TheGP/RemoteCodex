@@ -4,9 +4,15 @@ const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { exportCodexHistory, importCodexHistory, extendsCodexHistory, matchesCodexHistory, CodexAttachmentStore } = require('./codex-history.cjs');
 const { stateKey, hash } = require('./sync-state.cjs');
+const exportCacheLimit = 24;
+const exportBatchSize = 5;
+const historyPageSize = 50;
 
 class HistoryManager {
-  constructor(state) { this.state = state; this.queue = new Map(); this.owners = new Map(); this.importing = new Map(); this.cachedLoads = new Map(); this.starting = new Set(); this.completionThreads = new Map(); this.runs = new Map(); this.completedTurns = new Map(); this.errors = new Map(); this.repairAttempts = new Map(); this.forced = new Set(); this.reasoningErrors = new Map(); }
+  exportCache = new Map();
+  syncIntervalMs = 0;
+  nextSyncAt = 0;
+  constructor(state) { this.state = state; this.queue = new Map(); this.owners = new Map(); this.importing = new Map(); this.cachedLoads = new Map(); this.starting = new Set(); this.completionThreads = new Map(); this.runs = new Map(); this.completedTurns = new Map(); this.errors = new Map(); this.recoveryRetries = new Map(); this.repairAttempts = new Map(); this.forced = new Set(); this.reasoningErrors = new Map(); }
   get attachmentStore() { return this.attachments ||= new CodexAttachmentStore(path.join(this.state.sync.directory, 'attachment-events')); }
   captureAttachment(message) {
     if ((message.provider || 'codex') !== 'codex' || this.state.options().mode !== 'local') return;
@@ -16,14 +22,15 @@ class HistoryManager {
   get enabled() { return this.state.shared.enabled && this.state.connection.ready && (!this.state.connection.describe || this.state.connection.describe('codex').connected) && this.state.options().mode === 'local' && this.state.connection.supports('thread/list', 'codex'); }
   get home() { return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex')); }
   get nativeSession() { return this.state.connection.connections?.get('codex')?.session || this.state.connection.session; }
+  get syncTargetKey() { return JSON.stringify([this.state.shared.key, this.state.machine()]); }
   context() {
     const { sync, shared } = this.state; sync.load();
-    const key = JSON.stringify([shared.key, this.state.machine()]);
-    if (this.key !== key) { this.key = key; this.owners.clear(); this.queue.clear(); this.errors.clear(); this.repairAttempts.clear(); this.forced.clear(); this.cursor = null; this.scanned = false;
+    const key = this.syncTargetKey;
+    if (this.key !== key) { this.key = key; this.owners.clear(); this.queue.clear(); this.errors.clear(); this.repairAttempts.clear(); this.forced.clear(); this.exportCache.clear(); this.exportBatch = null; this.cursor = null; this.scanned = false;
       for (const op of sync.state.pending) if (op.kind === 'history' && op.machine === this.state.machine()) this.queue.set(op.id, { id: op.id }); }
     sync.state.localHistory ||= {};
     if (this.aliasSession !== this.state.connection.session || this.aliasNativeSession !== this.nativeSession || this.aliasKey !== key) {
-      this.cachedLoads.clear(); this.starting.clear(); this.runs.clear(); this.completionThreads.clear(); this.completedTurns.clear(); this.reasoningErrors.clear();
+      this.cachedLoads.clear(); this.starting.clear(); this.runs.clear(); this.completionThreads.clear(); this.completedTurns.clear(); this.reasoningErrors.clear(); this.recoveryRetries.clear();
       this.state.connection.setThreadAliases?.(sync.state.localHistory);
       this.aliasSession = this.state.connection.session; this.aliasNativeSession = this.nativeSession; this.aliasKey = key;
     }
@@ -156,11 +163,23 @@ class HistoryManager {
     this.context();
     if (this.archived(thread.id)) return;
     const failure = this.errors.get(thread.id);
-    if (failure && failure.retryAt > Date.now()) {
-      if ((!thread.path || thread.path === failure.path) && this.stamp(failure.path) === failure.stamp) return;
-      failure.retryAt = 0;
-    }
+    if (failure && !this.exportRetryReady(thread.id, failure, thread.path || failure.path)) return;
+    if (failure && thread.path && thread.path !== failure.path) failure.retryAt = 0;
     this.queue.set(thread.id, thread);
+  }
+  historyRevision(id) { return this.state.sync.state.entries[stateKey('history', this.state.machine(), id)]?.revision; }
+  exportRetryReady(id, failure, file = failure.path) {
+    return failure.retryAt <= Date.now() || file !== failure.path || this.stamp(file) !== failure.stamp || this.historyRevision(id) !== failure.revision;
+  }
+  recoverySource(id) {
+    const owner = this.owners.get(id), record = this.record(id);
+    return JSON.stringify([owner?.epoch, owner?.run_token, owner?.busy, owner?.requested, this.historyRevision(id), this.stamp(record?.path)]);
+  }
+  deferRecovery(id) {
+    const source = this.recoverySource(id), previous = this.recoveryRetries.get(id);
+    const delay = previous?.source === source ? Math.min(previous.delay * 2, 300000) : 30000;
+    this.recoveryRetries.set(id, { source, delay, retryAt: Date.now() + delay });
+    this.queue.set(id, { id });
   }
   stamp(file) {
     if (typeof file !== 'string' || !file) return null;
@@ -511,18 +530,31 @@ class HistoryManager {
     return Boolean(owner?.owner === this.state.shared.state.device && !owner.requested && (this.hasAuthority(id, owner) || owner.epoch === 1 && record?.path && !record.nativeId && this.stamp(record.path)));
   }
   retry(id) {
-    this.errors.delete(id); this.repairAttempts.delete(id); this.forced.add(id); this.queue.set(id, { id }); this.state.changed();
+    this.errors.delete(id); this.recoveryRetries.delete(id); this.repairAttempts.delete(id); this.forced.add(id); this.queue.set(id, { id }); this.state.changed();
   }
+  setSyncInterval(minutes) {
+    const interval = minutes * 60000;
+    if (interval === this.syncIntervalMs) return;
+    this.syncIntervalMs = interval;
+    this.nextSyncAt = Date.now() + interval;
+    this.exportBatch = null;
+  }
+  requestSync() { this.requestedSyncKey = this.syncTargetKey; }
   async export(thread, owner) {
     const context = this.context(), { connection, sync, shared } = this.state;
     if (this.importing.has(thread.id)) { this.queue.set(thread.id, thread); return false; }
     if (owner.epoch > 1 && !this.hasAuthority(thread.id, owner)) {
       try { await this.authorizeLocal(thread.id, owner); }
-      catch (error) { if (error.code === 'HISTORY_NOT_LOADED') return false; throw error; }
+      catch (error) {
+        if (error.code !== 'HISTORY_NOT_LOADED') throw error;
+        if (this.current(context)) this.deferRecovery(thread.id);
+        return false;
+      }
       if (!this.current(context)) return;
     }
     const { thread: native } = await connection.call('thread/read', { threadId: thread.id, includeTurns: false });
     if (!this.current(context)) return;
+    this.recoveryRetries.delete(thread.id);
     if (native.status?.type === 'active' || native.ephemeral || !native.path) { this.queue.set(thread.id, native); return; }
     const stamp = this.stamp(native.path), previous = this.record(thread.id);
     if (!stamp) {
@@ -535,12 +567,15 @@ class HistoryManager {
       }
     }
     if (!this.forced.has(thread.id) && stamp && stamp === previous?.stamp && this.manifest(thread.id)?.epoch === owner.epoch) return;
+    const cache = { snapshot: this.forced.has(thread.id) ? null : this.exportCache.get(thread.id) };
     let value;
-    try { value = await exportCodexHistory({ thread: { ...native, id: previous?.nativeId || native.id }, logicalId: thread.id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(thread.id), readBlob: id => fs.promises.readFile(sync.blobFile(id)) }); }
+    try { value = await exportCodexHistory({ thread: { ...native, id: previous?.nativeId || native.id }, logicalId: thread.id, home: this.home, attachmentRoots: [path.join(sync.directory, 'histories', hash(context.key), 'attachments')], attachmentStore: this.attachmentStore, keepBlob: data => sync.keepBlob(data), missingImageBase: this.manifest(thread.id), readBlob: id => fs.promises.readFile(sync.blobFile(id)), cache }); }
     catch (error) {
       if (this.current(context)) {
-        const failure = this.errors.get(thread.id);
-        this.errors.set(thread.id, { message: error.message, path: native.path, stamp, retryAt: Date.now() + 60000 });
+        const failure = this.errors.get(thread.id), revision = this.historyRevision(thread.id);
+        const sameSource = failure?.path === native.path && failure?.stamp === stamp && failure?.revision === revision && failure?.message === error.message;
+        const delay = sameSource ? Math.min((failure.delay || 60000) * 2, 900000) : 60000;
+        this.errors.set(thread.id, { message: error.message, path: native.path, stamp, revision, delay, retryAt: Date.now() + delay });
         this.state.sync.log('conversation.history.failed', { threadId: thread.id, error: error.message });
         if (failure?.message !== error.message) this.state.changed();
       }
@@ -548,6 +583,9 @@ class HistoryManager {
     }
     if (!this.current(context)) return;
     if (this.record(thread.id) !== previous || this.importing.has(thread.id)) { this.queue.set(thread.id, { id: thread.id }); return false; }
+    this.exportCache.delete(thread.id);
+    this.exportCache.set(thread.id, cache.snapshot);
+    if (this.exportCache.size > exportCacheLimit) this.exportCache.delete(this.exportCache.keys().next().value);
     this.forced.delete(thread.id);
     if (this.errors.delete(thread.id)) this.state.changed();
     const entry = sync.state.entries[stateKey('history', context.machine, thread.id)];
@@ -560,70 +598,167 @@ class HistoryManager {
   }
   async tick() {
     if (!this.enabled || this.running) return;
+    clearTimeout(this.timer); this.timer = null;
     this.running = true;
-    const context = this.context(); let progress = 0;
+    const context = this.context(); let progress = 0, refreshed = false;
+    const { device } = this.state.shared.state;
+    const localOwner = id => {
+      const owner = this.owners.get(id);
+      return owner?.owner === device ? owner : null;
+    };
+    const canExport = id => !this.syncIntervalMs || this.exportBatch?.has(id) || this.forced.has(id) || localOwner(id)?.requested;
+    const isReady = ([id, thread]) => {
+      if (!canExport(id) && !localOwner(id)?.busy) return false;
+      const recovery = this.recoveryRetries.get(id);
+      if (recovery && recovery.retryAt > Date.now() && recovery.source === this.recoverySource(id)) return false;
+      const failure = this.errors.get(id);
+      return !failure || this.exportRetryReady(id, failure, thread.path || failure.path);
+    };
     try {
       await this.refresh();
-      for (const id of new Set([...this.queue.keys(), ...this.errors.keys()])) if (this.archived(id)) { this.queue.delete(id); if (this.errors.delete(id)) this.state.changed(); }
-      for (const [id, failure] of this.errors) if (failure.retryAt <= Date.now() || this.stamp(failure.path) !== failure.stamp) this.queue.set(id, { id });
-      for (const owner of this.owners.values()) if (owner.owner === this.state.shared.state.device && !this.archived(owner.id)) {
+      if (!this.current(context)) return;
+      refreshed = true;
+      const syncRequested = this.requestedSyncKey === context.key;
+      this.requestedSyncKey = null;
+      const now = Date.now(), startingBatch = this.syncIntervalMs > 0 && (syncRequested || now >= this.nextSyncAt);
+      if (startingBatch) {
+        this.exportBatch = new Set(this.queue.keys());
+        this.nextSyncAt = now + this.syncIntervalMs;
+        this.scanned = false;
+      }
+      const queueHistory = (id, thread) => {
+        this.queue.set(id, thread);
+        if (startingBatch) this.exportBatch?.add(id);
+      };
+      for (const id of new Set([...this.queue.keys(), ...this.errors.keys()])) if (this.archived(id)) {
+        this.queue.delete(id); this.recoveryRetries.delete(id); this.exportBatch?.delete(id);
+        if (this.errors.delete(id)) this.state.changed();
+      }
+      for (const [id, failure] of this.errors) if ((startingBatch || canExport(id)) && this.exportRetryReady(id, failure)) queueHistory(id, { id });
+      for (const owner of this.owners.values()) {
+        if (this.queue.has(owner.id) || owner.owner !== device || (!owner.busy && !startingBatch && !canExport(owner.id)) || this.archived(owner.id)) continue;
         const local = this.record(owner.id);
-        if (owner.busy || local && (this.manifest(owner.id)?.epoch !== owner.epoch || this.stamp(local.path) !== local.stamp)) this.queue.set(owner.id, { id: owner.id });
+        if (owner.busy || local && (this.manifest(owner.id)?.epoch !== owner.epoch || this.stamp(local.path) !== local.stamp)) queueHistory(owner.id, { id: owner.id });
       }
       for (const owner of this.owners.values()) if (owner.owner === this.state.shared.state.device && owner.requested && !this.archived(owner.id)) { this.queue.delete(owner.id); this.queue = new Map([[owner.id, { id: owner.id }], ...this.queue]); }
-      if (!this.scanned || !this.queue.size) {
-        const page = await this.state.connection.call('thread/list', { provider: 'codex', limit: 50, cursor: this.cursor, sortKey: 'updated_at' });
+      let remaining = exportBatchSize;
+      const processEntries = async entries => {
+        const exported = [];
+        for (const [id, thread] of entries) {
+          if (!remaining) break;
+          if (!this.current(context)) return;
+          this.queue.delete(id);
+          const knownOwner = this.owners.get(id);
+          if (!knownOwner) remaining--;
+          const owner = knownOwner || await this.ownership(id);
+          if (owner.owner !== this.state.shared.state.device) { this.recoveryRetries.delete(id); progress++; continue; }
+          if (this.starting.has(id)) { this.queue.set(id, thread); continue; }
+          const needsRecovery = owner.busy;
+          if (needsRecovery) {
+            if (knownOwner) remaining--;
+            if (!await this.recover(id, owner)) { this.queue.set(id, thread); continue; }
+          }
+          if (!this.current(context)) return;
+          if (!canExport(id)) { this.queue.set(id, thread); continue; }
+          this.exportBatch?.delete(id);
+          const { sync } = this.state;
+          const key = stateKey('history', context.machine, id), entry = sync.state.entries[key], local = this.record(id);
+          const pending = sync.state.pending.some(op => op.key === key);
+          if (!pending && !owner.requested && !owner.busy && !this.forced.has(id) && !this.errors.has(id) &&
+              !this.importing.has(id) && !sync.state.conflicts[key] && thread.status?.type !== 'active' &&
+              local?.stamp && local.digest === entry?.value?.digest && local.revision === entry?.revision &&
+              entry?.value?.epoch === owner.epoch && this.stamp(thread.path || local.path) === local.stamp) {
+            progress++; continue;
+          }
+          if (knownOwner && !needsRecovery) remaining--;
+          if (pending && !this.hasPendingHistory(id, owner.epoch)) {
+            const signature = JSON.stringify([local?.digest, entry?.revision, sync.state.conflicts[key]?.remote?.revision]);
+            if (this.repairAttempts.get(id) !== signature) {
+              this.repairAttempts.set(id, signature);
+              try { await this.repairPendingHistory(id, owner.epoch); }
+              catch (error) { this.state.sync.log('conversation.history.repair.failed', { threadId: id, error: error.message }); }
+              if (!this.current(context)) return;
+            }
+          }
+          if (await this.export(thread, owner) === false) { progress++; continue; }
+          if (!this.current(context)) return;
+          if (!this.queue.has(id)) progress++;
+          const candidate = { id, thread, owner, key };
+          if (owner.requested) await this.publishExports(context, [candidate]);
+          else exported.push(candidate);
+        }
+        await this.publishExports(context, exported);
+      };
+      const handoffs = [...this.queue].filter(entry => {
+        const id = entry[0], owner = localOwner(id);
+        return owner?.requested && !owner.busy && !this.starting.has(id) && !this.state.historyBlocked?.(id) && isReady(entry);
+      }).slice(0, exportBatchSize);
+      if (handoffs.length) await processEntries(handoffs);
+      if (!remaining || !this.current(context)) return;
+      const attempted = new Set(handoffs.map(([id]) => id));
+      const isPending = entry => !attempted.has(entry[0]) && isReady(entry);
+      let entries = [...this.queue].filter(isPending);
+      const scan = this.syncIntervalMs ? this.exportBatch && !this.scanned : !this.scanned || !handoffs.length && !entries.length;
+      if (scan) {
+        const page = await this.state.connection.call('thread/list', { provider: 'codex', limit: historyPageSize, cursor: this.cursor, sortKey: 'updated_at' });
         if (!this.current(context)) return;
-        for (const thread of page.data) this.state.captureThread(thread);
+        for (const thread of page.data) {
+          this.state.captureThread(thread);
+          if (this.queue.has(thread.id)) this.exportBatch?.add(thread.id);
+        }
         this.cursor = page.nextCursor; this.scanned = !this.cursor;
+        entries = [...this.queue].filter(isPending);
       }
-      const ready = [...this.queue].filter(([id]) => { const failure = this.errors.get(id); return !failure || failure.retryAt <= Date.now() || this.stamp(failure.path) !== failure.stamp; });
-      for (const [id, thread] of ready.slice(0, 5)) {
-        if (!this.current(context)) return;
-        this.queue.delete(id);
-        const owner = this.owners.get(id) || await this.ownership(id);
-        if (owner.owner !== this.state.shared.state.device) { progress++; continue; }
-        if (this.starting.has(id)) { this.queue.set(id, thread); continue; }
-        if (owner.busy && !await this.recover(id, owner)) { this.queue.set(id, thread); continue; }
-        if (!this.current(context)) return;
-        if (this.state.sync.state.pending.some(op => op.kind === 'history' && op.id === id) && !this.hasPendingHistory(id, owner.epoch)) {
-          const signature = JSON.stringify([this.record(id)?.digest, this.state.sync.state.entries[stateKey('history', context.machine, id)]?.revision, this.state.sync.state.conflicts[stateKey('history', context.machine, id)]?.remote?.revision]);
-          if (this.repairAttempts.get(id) !== signature) {
-            this.repairAttempts.set(id, signature);
-            try { await this.repairPendingHistory(id, owner.epoch); }
-            catch (error) { this.state.sync.log('conversation.history.repair.failed', { threadId: id, error: error.message }); }
-            if (!this.current(context)) return;
-          }
-        }
-        if (await this.export(thread, owner) === false) { progress++; continue; }
-        if (!this.current(context)) return;
-        if (!this.queue.has(id)) progress++;
-        await this.state.sync.tick();
-        if (!this.current(context)) return;
-        const record = this.record(id), manifest = this.manifest(id);
-        if (record?.digest && manifest?.digest === record.digest) {
-          record.revision = this.state.sync.state.entries[stateKey('history', context.machine, id)].revision;
-          this.state.sync.save();
-        }
-        if (owner.requested && !this.queue.has(id) && !this.state.historyBlocked?.(id) && !this.state.sync.state.pending.some(op => op.kind === 'history' && op.id === id) && !this.state.sync.state.conflicts[stateKey('history', context.machine, id)] && record?.digest === manifest?.digest) {
-          if (this.state.connection.supports('thread/goal/get', 'codex')) {
-            const { goal } = await this.state.connection.call('thread/goal/get', { threadId: id });
-            if (!this.current(context)) return;
-            if (goal?.status === 'active') { this.observe(thread); continue; }
-          }
-          const fresh = (await this.state.connection.call('thread/read', { threadId: id, includeTurns: false })).thread;
-          if (!this.current(context)) return;
-          if (fresh.status?.type === 'active' || fresh.path !== record.path || this.stamp(fresh.path) !== record.stamp || this.state.historyBlocked?.(id) || this.starting.has(id)) { this.observe(fresh); continue; }
-          const next = await this.state.shared.bridge.call('history-release', { machine: context.machine, id, epoch: owner.epoch, digest: manifest.digest });
-          if (!this.current(context)) return;
-          this.owners.set(id, next); this.state.changed();
-        }
-      }
+      await processEntries(entries.slice(0, historyPageSize));
     } finally {
       this.running = false;
-      if (this.background && this.current(context) && progress && (this.queue.size || !this.scanned)) {
-        clearTimeout(this.timer); this.timer = setTimeout(() => this.state.tick().catch(error => this.state.sync.failed(error)), 1000); this.timer.unref();
+      if (this.background && refreshed && this.current(context)) {
+        const syncRequested = this.requestedSyncKey === context.key;
+        const scanning = (!this.syncIntervalMs || this.exportBatch) && !this.scanned;
+        if (syncRequested || progress && (scanning || [...this.queue].some(isReady))) {
+          this.timer = setTimeout(() => this.state.tick().catch(error => this.state.sync.failed(error)), 1000); this.timer.unref();
+        }
       }
+    }
+  }
+  async publishExports(context, exported) {
+    if (!exported.length || !this.current(context)) return;
+    const { sync } = this.state;
+    const keys = new Set(exported.map(({ key }) => key));
+    if (sync.state.pending.some(op => keys.has(op.key))) {
+      for (let pass = 0; pass < exported.length; pass++) {
+        const sequence = sync.state.sequence;
+        await sync.tick();
+        if (!this.current(context)) return;
+        if (sequence === sync.state.sequence || !sync.state.pending.some(op => keys.has(op.key) && !op.parent && !op.invalid && !op.error && !sync.state.conflicts[op.key])) break;
+      }
+    }
+    let changedRevision = false;
+    for (const { id, key } of exported) {
+      const record = this.record(id), manifest = this.manifest(id);
+      const revision = sync.state.entries[key]?.revision;
+      if (record?.digest && manifest?.digest === record.digest && record.revision !== revision) {
+        record.revision = revision;
+        changedRevision = true;
+      }
+    }
+    if (changedRevision) sync.save();
+    for (const { id, thread, owner, key } of exported) {
+      const record = this.record(id), manifest = this.manifest(id);
+      const eligible = () => !this.archived(id) && !this.queue.has(id) && !this.starting.has(id) && !this.state.historyBlocked?.(id) &&
+        !sync.state.pending.some(op => op.key === key) && !sync.state.conflicts[key] && this.record(id) === record && this.manifest(id)?.digest === manifest?.digest;
+      if (!owner.requested || !record?.digest || record.digest !== manifest?.digest || !eligible()) continue;
+      if (this.state.connection.supports('thread/goal/get', 'codex')) {
+        const { goal } = await this.state.connection.call('thread/goal/get', { threadId: id });
+        if (!this.current(context)) return;
+        if (goal?.status === 'active') { this.observe(thread); continue; }
+      }
+      const fresh = (await this.state.connection.call('thread/read', { threadId: id, includeTurns: false })).thread;
+      if (!this.current(context)) return;
+      if (fresh.status?.type === 'active' || fresh.path !== record.path || this.stamp(fresh.path) !== record.stamp || !eligible()) { this.observe(fresh); continue; }
+      const next = await this.state.shared.bridge.call('history-release', { machine: context.machine, id, epoch: owner.epoch, digest: manifest.digest });
+      if (!this.current(context)) return;
+      this.owners.set(id, next); this.state.changed();
     }
   }
   async read(id, { refresh = false } = {}) {

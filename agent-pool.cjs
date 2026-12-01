@@ -251,7 +251,7 @@ class AgentPool extends EventEmitter {
   async call(method, params = {}, timeout, context = {}) {
     const session = this.session;
     if (method === 'thread/list' && params.projectId && !params.provider && this.projects.has(params.projectId) && (!context.provider || context.provider === agentTarget(params.projectId, 'project').provider)) return this.list(method, params, timeout);
-    if (['thread/list', 'project/list'].includes(method) && !params.provider && !context.provider && (params.projectId === undefined || params.projectId === null)) return this.list(method, params, timeout);
+    if (['thread/list', 'project/list'].includes(method) && !params.provider && !context.provider && (params.projectId === undefined || params.projectId === null)) return this.list(method, params, timeout, context.onSearchTitles);
     if (['model/list', 'collaborationMode/list'].includes(method) && !params.provider && !context.provider) {
       const entries = [...this.connections].filter(([, connection]) => connection.ready && connection.supports(method));
       if (!this.ready) throw new Error('Connect to a coding agent first.');
@@ -262,10 +262,15 @@ class AgentPool extends EventEmitter {
       return { data: results.flatMap(result => result.status === 'fulfilled' ? result.value.data || [] : []), nextCursor: null, ...(errors.length ? { errors } : {}) };
     }
     const provider = this.providerFor(params, context), connection = this.connectionFor(provider);
+    const requestedThreadId = params.threadId;
+    const canonicalThreadId = method === 'thread/read' && provider === 'codex' ? this.threadIdentity(provider, requestedThreadId) : requestedThreadId;
+    if (canonicalThreadId !== requestedThreadId) params = { ...params, threadId: canonicalThreadId };
     const native = this.nativeParams(provider, params); delete native.provider;
-    return this.result(provider, method, await connection.call(method, native, timeout));
+    const result = this.result(provider, method, await connection.call(method, native, timeout));
+    if (canonicalThreadId !== requestedThreadId && result?.thread?.id === canonicalThreadId) result.requestedThreadId = requestedThreadId;
+    return result;
   }
-  async list(method, params, timeout) {
+  async list(method, params, timeout, onSearchTitles) {
     const projectProvider = method === 'thread/list' && params.projectId ? agentTarget(params.projectId, 'project').provider : null;
     const entries = [...this.connections].filter(([id, connection]) => connection.ready && connection.supports(method) && (!projectProvider || id === projectProvider || !connection.supports('project/list')));
     if (!this.ready) throw new Error('Connect to a coding agent first.');
@@ -275,7 +280,9 @@ class AgentPool extends EventEmitter {
     if (codex) entries.push([historySource, codex]);
     if (entries.length === 1 && method !== 'project/list' && !projectProvider && !filterFolders && !String(params.cursor || '').startsWith('agents:')) {
       const [id, connection] = entries[0];
-      return this.result(id, method, await connection.call(method, params, timeout));
+      const result = this.result(id, method, await connection.call(method, params, timeout));
+      if (method === 'thread/list' && params.searchTerm) onSearchTitles?.(result.data);
+      return result;
     }
     const signature = JSON.stringify([method, { ...params, cursor: undefined }, entries.map(([id]) => id)]);
     let previous = params.cursor ? this.pages.get(params.cursor) : null;
@@ -318,6 +325,7 @@ class AgentPool extends EventEmitter {
           const rows = method === 'thread/list' && Object.hasOwn(params, 'projectId') ? result.data.filter(thread => (thread.projectId || null) === (params.projectId || null)) : result.data || [];
           state.buffers.set(source, rows); state.cursors.set(source, result.nextCursor);
           if (!result.nextCursor) state.ended.add(source);
+          if (!searchHistory && method === 'thread/list' && params.searchTerm && this.session === state.session) onSearchTitles?.(rows);
         } while (!state.buffers.get(source).length && !state.ended.has(source));
       }));
       if (this.session !== state.session) throw new Error('The agent connections changed.');

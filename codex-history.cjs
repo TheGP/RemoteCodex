@@ -1,13 +1,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
-const { createGzip, createGunzip } = require('node:zlib');
+const { gzip, createGunzip } = require('node:zlib');
+const { promisify } = require('node:util');
 const { Readable } = require('node:stream');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { hash } = require('./sync-state.cjs');
 const { CodexAttachmentStore, readCodexImage, imageExtension } = require('./codex-attachments.cjs');
 
 const maxBytes = 512 * 1024 * 1024, chunkBytes = 4 * 1024 * 1024, maxImage = 20 * 1024 * 1024;
+const blockBytes = 512 * 1024, maxChunks = maxBytes / chunkBytes;
+const compress = promisify(gzip);
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
 const token = 'remote-codex-attachment:';
@@ -26,7 +29,8 @@ async function* lines(stream) {
       if (length > 32 * 1024 * 1024) throw new Error('Conversation record exceeds 32 MB.');
       if (end < 0) break;
       bytes += length + 1;
-      yield { line: Buffer.concat(pending, length).toString('utf8'), end: bytes };
+      const raw = Buffer.concat(pending, length);
+      yield { raw, line: raw.toString('utf8'), end: bytes };
       pending = []; length = 0; start = end + 1;
     }
   }
@@ -45,7 +49,92 @@ async function transformImages(value, image, selected = false, identity = null) 
     else if (child && typeof child === 'object') await transformImages(child, image, selected, identity);
   }
 }
-async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBlob, attachmentRoots = [], attachmentStore, repairReasoningId, missingImageBase, readBlob }) {
+async function cachedBlob(chunk, readBlob) {
+  const data = await readBlob(chunk.hash);
+  if (!Buffer.isBuffer(data) || data.length !== chunk.bytes || hash(data) !== chunk.hash) throw new Error('Cached conversation checksum does not match.');
+  return data;
+}
+function historyCompactionRange(chunks, reusedCount) {
+  const requiredSpace = (chunks.length - maxChunks) * chunkBytes;
+  let start = 0, bytes = 0, reusedBytes = 0, freeSpace = 0, best;
+  for (let end = 0; end < chunks.length; end++) {
+    bytes += chunks[end].bytes;
+    if (end < reusedCount) reusedBytes += chunks[end].bytes;
+    freeSpace += chunkBytes - chunks[end].bytes;
+    while (freeSpace >= requiredSpace) {
+      if (!best || reusedBytes < best.reusedBytes || reusedBytes === best.reusedBytes && bytes <= best.bytes) best = { start, count: end - start + 1, reusedBytes, bytes };
+      bytes -= chunks[start].bytes;
+      if (start < reusedCount) reusedBytes -= chunks[start].bytes;
+      freeSpace -= chunkBytes - chunks[start].bytes;
+      start++;
+    }
+  }
+  return best;
+}
+async function storeHistoryBlocks(records, { keepBlob, readBlob, previous, prefix }) {
+  const blocks = prefix ? [...previous.blocks] : [], chunks = prefix ? [...previous.chunks] : [];
+  let reusedCount = chunks.length;
+  let reuse = prefix ? null : previous, reusedBytes = 0;
+  let pending = [], pendingBytes = 0, compressedBytes = prefix ? chunks.reduce((size, chunk) => size + chunk.bytes, 0) : 0;
+  const flush = (target = chunks) => {
+    if (!pendingBytes) return;
+    const data = Buffer.concat(pending, pendingBytes);
+    target.push({ hash: keepBlob(data), bytes: data.length });
+    pending = []; pendingBytes = 0;
+  };
+  const append = (data, target = chunks) => {
+    for (let offset = 0; offset < data.length;) {
+      const part = data.subarray(offset, offset + chunkBytes - pendingBytes);
+      pending.push(part); pendingBytes += part.length; offset += part.length;
+      if (pendingBytes === chunkBytes) flush(target);
+    }
+  };
+  // Keep complete wire chunks from the unchanged prefix, including across gzip members.
+  const finishReuse = async () => {
+    if (!reuse) return;
+    let remaining = reusedBytes;
+    for (const chunk of reuse.chunks) {
+      if (!remaining) break;
+      if (remaining < chunk.bytes) { append((await cachedBlob(chunk, readBlob)).subarray(0, remaining)); break; }
+      chunks.push(chunk); remaining -= chunk.bytes;
+    }
+    compressedBytes = reusedBytes;
+    reusedCount = chunks.length;
+    reuse = null;
+  };
+  let rows = [], length = 0;
+  const seal = async () => {
+    const data = Buffer.concat(rows, length), checksum = hash(data), old = reuse?.blocks[blocks.length];
+    if (old?.checksum === checksum && old.records === rows.length) {
+      blocks.push(old); reusedBytes += old.bytes;
+    } else {
+      await finishReuse();
+      const compressed = await compress(data);
+      compressedBytes += compressed.length;
+      if (compressedBytes > maxBytes) throw new Error('Compressed conversation history exceeds 512 MB.');
+      blocks.push({ checksum, records: rows.length, bytes: compressed.length });
+      append(compressed);
+    }
+    rows = []; length = 0;
+  };
+  for await (const record of records) {
+    if (length && length + record.length > blockBytes) await seal();
+    rows.push(record); length += record.length;
+    if (length >= blockBytes || rows.length === reuse?.blocks[blocks.length]?.records) await seal();
+  }
+  if (length) await seal();
+  await finishReuse();
+  flush();
+  if (chunks.length > maxChunks) {
+    // Free the required slots while re-uploading as little existing data as possible.
+    const { start, count } = historyCompactionRange(chunks, reusedCount), compacted = [];
+    for (const chunk of chunks.slice(start, start + count)) append(await cachedBlob(chunk, readBlob), compacted);
+    flush(compacted);
+    chunks.splice(start, count, ...compacted);
+  }
+  return { blocks, chunks };
+}
+async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBlob, attachmentRoots = [], attachmentStore, repairReasoningId, missingImageBase, readBlob, cache }) {
   if (!uuid.test(thread?.id) || !uuid.test(logicalId) || thread.ephemeral) throw new Error('This conversation cannot be exported.');
   if (repairReasoningId !== undefined && (typeof repairReasoningId !== 'string' || !/^rs_[A-Za-z0-9_-]{1,996}$/.test(repairReasoningId))) throw new Error('Invalid reasoning repair identity.');
   const reasoningRepairs = new Set(), reasoningSummaries = new Set(), visibleReasoning = new Set();
@@ -83,7 +172,25 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
   const meta = await readMeta(first.file), seen = new Set(), sources = [], attachments = new Map(), missingImages = new Set();
   let missingImageIds;
   if (meta.payload.id !== thread.id) throw new Error('Conversation history identity does not match.');
+  let previous = !repairReasoningId && readBlob && cache?.snapshot;
+  if (previous?.id !== logicalId) previous = null;
+  if (previous) {
+    try { for (const chunk of previous.chunks) await cachedBlob(chunk, readBlob); }
+    catch (error) {
+      if (error.code && error.code !== 'ENOENT') throw error;
+      previous = null;
+    }
+  }
+  const canCheckSource = cache && !repairReasoningId && !meta.payload.history_base;
+  let sourceChecksum = canCheckSource ? createHash('sha256') : null;
+  let prefix = null;
+  if (sourceChecksum && previous?.source?.file === first.file && previous.source.size <= first.stat.size) {
+    for await (const part of fs.createReadStream(first.file, { end: previous.source.size - 1 })) sourceChecksum.update(part);
+    if (sourceChecksum.copy().digest('hex') === previous.source.checksum) prefix = previous.source;
+    else sourceChecksum = createHash('sha256');
+  }
   const images = async (file, _url, selected, identity) => {
+    sourceChecksum = null;
     if (typeof file !== 'string') throw new Error('Invalid conversation image reference.');
     if (file.startsWith('file://')) file = fileURLToPath(file);
     let image;
@@ -125,10 +232,10 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
     return token + id;
   };
   async function* records(file, boundary = null) {
-    const source = await checked(file);
+    const source = file === first.file ? first : await checked(file);
     if (seen.has(source.file) || seen.size >= 100) throw new Error('Conversation history has a cyclic or excessive base chain.');
     seen.add(source.file); sources.push(source);
-    const head = await readMeta(source.file), base = head.payload.history_base;
+    const head = source === first ? meta : await readMeta(source.file), base = head.payload.history_base;
     if (base) {
       if (!uuid.test(base.thread_id) || !Number.isSafeInteger(base.end_ordinal_exclusive) || base.end_ordinal_exclusive < 0 || !Number.isSafeInteger(base.end_byte_offset) || base.end_byte_offset <= 0) throw new Error('Invalid conversation history boundary.');
       const matches = roots.flatMap(root => fs.globSync('**/*' + base.thread_id + '.jsonl', { cwd: root }).filter(file => !file.split(path.sep).includes('remote-codex-sync')).map(file => path.join(root, file)));
@@ -137,8 +244,11 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
     }
     if (boundary && boundary.end_byte_offset > source.stat.size) throw new Error('Conversation history boundary exceeds its file.');
     let end = 0;
-    const stream = fs.createReadStream(source.file, boundary ? { end: boundary.end_byte_offset - 1 } : { end: source.stat.size - 1 });
+    const start = prefix?.size || 0;
+    if (start === source.stat.size) return;
+    const stream = fs.createReadStream(source.file, { start, end: (boundary?.end_byte_offset ?? source.stat.size) - 1 });
     for await (const record of lines(stream)) {
+      sourceChecksum?.update(record.raw).update('\n');
       end = record.end; const row = parse(record.line);
       if (row.type === 'session_meta') continue;
       if (boundary && (!Number.isSafeInteger(row.ordinal) || row.ordinal >= boundary.end_ordinal_exclusive)) throw new Error('Conversation history boundary does not match its records.');
@@ -151,11 +261,12 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
     }
     if (boundary && end !== boundary.end_byte_offset) throw new Error('Conversation history boundary is incomplete.');
   }
-  const checksum = createHash('sha256'); let bytes = 0, count = 0;
+  const checksum = prefix ? prefix.portableChecksum.copy() : createHash('sha256');
+  let bytes = prefix?.bytes || 0, count = prefix?.count || 0;
   async function* portable() {
     const header = structuredClone(meta); delete header.payload.history_base; header.ordinal = 0;
     header.payload.id = logicalId; header.payload.session_id = logicalId;
-    for await (const record of (async function* () { yield header; yield* records(first.file); })()) {
+    for await (const record of (async function* () { if (!prefix) yield header; yield* records(first.file); })()) {
       if (record.type === 'event_msg' && record.payload?.thread_id) record.payload.thread_id = logicalId;
       if (++count > 1000000) throw new Error('Conversation has too many history records.');
       const data = Buffer.from(JSON.stringify(record) + '\n'); bytes += data.length;
@@ -163,19 +274,10 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
       checksum.update(data); yield data;
     }
   }
-  const input = Readable.from(portable()), compressed = createGzip();
-  input.on('error', error => compressed.destroy(error)); input.pipe(compressed);
-  const chunks = []; let pending = Buffer.alloc(0), compressedBytes = 0;
-  try { for await (const data of compressed) {
-    compressedBytes += data.length;
-    if (compressedBytes > maxBytes) throw new Error('Compressed conversation history exceeds 512 MB.');
-    pending = Buffer.concat([pending, data]);
-    while (pending.length >= chunkBytes) { const part = pending.subarray(0, chunkBytes); chunks.push({ hash: keepBlob(part), bytes: part.length }); pending = pending.subarray(chunkBytes); }
-  } } finally { input.destroy(); compressed.destroy(); }
-  if (pending.length) chunks.push({ hash: keepBlob(pending), bytes: pending.length });
+  const { blocks, chunks } = await storeHistoryBlocks(portable(), { keepBlob, readBlob, previous, prefix });
   for (const source of sources) {
     const stat = await fs.promises.stat(source.file);
-    if (stat.size !== source.stat.size || stat.mtimeMs !== source.stat.mtimeMs || stat.ino !== source.stat.ino) throw new Error('Conversation changed while exporting; it will be retried.');
+    if (stat.size !== source.stat.size || stat.mtimeMs !== source.stat.mtimeMs || stat.ctimeMs !== source.stat.ctimeMs || stat.ino !== source.stat.ino) throw new Error('Conversation changed while exporting; it will be retried.');
   }
   if (repairReasoningId && !reasoningRepairs.has(repairReasoningId)) {
     const error = new Error('The rejected reasoning item has no recognized damage; the original conversation was kept.');
@@ -183,6 +285,10 @@ async function exportCodexHistory({ thread, logicalId = thread?.id, home, keepBl
     throw error;
   }
   if ([...reasoningSummaries].some(id => !visibleReasoning.has(id))) throw new Error('Reasoning summaries cannot be preserved safely; the original conversation was kept.');
+  if (cache && !repairReasoningId) {
+    const source = sourceChecksum && { file: first.file, size: first.stat.size, checksum: sourceChecksum.digest('hex'), portableChecksum: checksum.copy(), bytes, count };
+    cache.snapshot = { id: logicalId, blocks, chunks, source };
+  }
   return { format: 'codex-rollout-v1', id: logicalId, digest: checksum.digest('hex'), bytes, chunks, attachments: [...attachments.values()], ...(missingImages.size ? { missingImages: missingImages.size } : {}), ...(repairReasoningId ? { reasoningRepairs: [...reasoningRepairs] } : {}), blobs: [...new Map([...chunks, ...attachments.values()].map(blob => [blob.hash, { hash: blob.hash, bytes: blob.bytes }])).values()] };
 }
 async function importCodexHistory({ manifest, nativeId = manifest?.id, home, cwd, readBlob, directory }) {
@@ -262,9 +368,7 @@ async function* historyRecords(manifest, readBlob) {
   const input = Readable.from((async function* () {
     for (const chunk of manifest.chunks) {
       if (!digest.test(chunk?.hash) || !Number.isSafeInteger(chunk.bytes) || chunk.bytes <= 0 || chunk.bytes > chunkBytes) throw new Error('Invalid cached conversation chunk.');
-      const data = await readBlob(chunk.hash);
-      if (!Buffer.isBuffer(data) || data.length !== chunk.bytes || hash(data) !== chunk.hash) throw new Error('Cached conversation checksum does not match.');
-      yield data;
+      yield await cachedBlob(chunk, readBlob);
     }
   })()), output = createGunzip();
   input.on('error', error => output.destroy(error)); input.pipe(output);
@@ -320,9 +424,7 @@ async function extendsCodexHistory({ manifest, base, readBlob, allowImageViewCha
   const input = Readable.from((async function* () {
     for (const chunk of manifest.chunks) {
       if (!digest.test(chunk?.hash) || !Number.isSafeInteger(chunk.bytes) || chunk.bytes <= 0 || chunk.bytes > chunkBytes) throw new Error('Invalid cached conversation chunk.');
-      const data = await readBlob(chunk.hash);
-      if (!Buffer.isBuffer(data) || data.length !== chunk.bytes || hash(data) !== chunk.hash) throw new Error('Cached conversation checksum does not match.');
-      yield data;
+      yield await cachedBlob(chunk, readBlob);
     }
   })()), output = createGunzip();
   input.on('error', error => output.destroy(error)); input.pipe(output);

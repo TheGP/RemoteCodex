@@ -125,6 +125,165 @@ test('only an idle owned native conversation exports in the background and its p
   assert.ok([...a.calls, ...b.calls].every(call => ['thread/list', 'thread/read', 'thread/unsubscribe', 'thread/resume'].includes(call.method)));
 });
 
+test('idle history polling skips work for synced snapshots and still publishes a changed rollout', async t => {
+  const f = fixture(t), { a } = f, threads = Array.from({ length: 5 }, () => f.create(a));
+  await a.history.tick();
+  const revision = a.state.sync.state.sequence;
+  assert.ok(threads.every(thread => a.state.catalog('history', thread.id)));
+  a.calls.length = 0; a.bridgeCalls.length = 0;
+  await a.history.tick();
+  assert.deepEqual(a.calls.map(call => call.method), ['thread/list']);
+  assert.deepEqual(a.bridgeCalls.map(call => call.method), ['history-owners']);
+  assert.equal(a.state.sync.state.sequence, revision);
+  const [changed] = threads;
+  const before = a.state.catalog('history', changed.id);
+  fs.appendFileSync(changed.path, encode([question(2, 'Edited in another client')]));
+  a.calls.length = 0;
+  await a.history.tick();
+  assert.deepEqual(a.calls.filter(call => call.method === 'thread/read').map(call => call.params.threadId), [changed.id]);
+  const after = a.state.catalog('history', changed.id);
+  assert.notEqual(after.digest, before.digest);
+  assert.deepEqual(after.chunks.slice(0, -1), before.chunks);
+});
+
+test('queued unchanged histories are checked once and leave the export budget available', async t => {
+  const f = fixture(t), { a } = f, threads = Array.from({ length: 7 }, () => f.create(a));
+  await a.history.tick(); await a.history.tick();
+  const changed = threads.at(-1), before = a.state.catalog('history', changed.id).digest;
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  a.history.setSyncInterval(10);
+  fs.appendFileSync(changed.path, encode([question(2, 'New message behind synced chats')]));
+  threads.forEach(thread => a.history.observe(thread));
+  const probes = new Map(), stamp = a.history.stamp.bind(a.history);
+  t.mock.method(a.history, 'stamp', file => { probes.set(file, (probes.get(file) || 0) + 1); return stamp(file); });
+  a.calls.length = 0;
+  now += 600000;
+  await a.history.tick();
+  assert.deepEqual(threads.slice(0, -1).map(thread => probes.get(thread.path)), [1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(a.calls.filter(call => call.method === 'thread/read').map(call => call.params.threadId), [changed.id]);
+  assert.notEqual(a.state.catalog('history', changed.id).digest, before);
+});
+
+test('delayed history sync waits ten minutes, drains the batch, and keeps later changes for the next sync', async t => {
+  const f = fixture(t), { a } = f, threads = Array.from({ length: 6 }, () => f.create(a));
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  a.history.setSyncInterval(10);
+  threads.forEach(thread => a.history.observe(thread));
+  now += 599999;
+  await a.history.tick();
+  assert.equal(a.calls.length, 0);
+  assert.ok(threads.every(thread => !a.state.catalog('history', thread.id)));
+  now++;
+  await a.history.tick();
+  assert.equal(threads.filter(thread => a.state.catalog('history', thread.id)).length, 5);
+  const first = threads[0], original = a.state.catalog('history', first.id).digest;
+  fs.appendFileSync(first.path, encode([question(2, 'Queued during the previous batch')]));
+  a.history.observe(first);
+  await a.history.tick();
+  assert.ok(threads.every(thread => a.state.catalog('history', thread.id)));
+  assert.equal(a.state.catalog('history', first.id).digest, original);
+  await a.state.tick({ uploadHistoryNow: true });
+  assert.notEqual(a.state.catalog('history', first.id).digest, original);
+});
+
+test('Sync now requested during metadata loading uploads history after reconnect', async t => {
+  const f = fixture(t), { a } = f, thread = f.create(a), waiting = gate();
+  a.history.setSyncInterval(10);
+  const hydrate = a.state.sync.hydrate.bind(a.state.sync);
+  a.state.sync.hydrate = async () => { waiting.begin(); await waiting.held; await hydrate(); };
+  const reconnect = a.state.tick();
+  await waiting.started;
+  try {
+    await a.state.tick({ uploadHistoryNow: true });
+    assert.equal(a.state.catalog('history', thread.id), undefined);
+  } finally { waiting.release(); await reconnect; }
+  assert.ok(a.state.catalog('history', thread.id));
+});
+
+test('a queued Sync now request only applies to its original destination', async t => {
+  for (const change of ['storage', 'machine']) await t.test(change, async t => {
+    const f = fixture(t), { a } = f, thread = f.create(a), waiting = gate();
+    a.history.setSyncInterval(10);
+    const hydrate = a.state.sync.hydrate.bind(a.state.sync);
+    a.state.sync.hydrate = async () => {
+      a.state.sync.hydrate = hydrate;
+      waiting.begin(); await waiting.held; await hydrate();
+    };
+    const reconnect = a.state.tick();
+    await waiting.started;
+    try {
+      await a.state.tick({ uploadHistoryNow: true });
+      if (change === 'storage') a.shared.key = 'other-fixture:/other-storage';
+      else a.switchMachine('access:other-machine');
+    } finally { waiting.release(); await reconnect; }
+    await a.state.tick();
+    assert.equal(a.state.catalog('history', thread.id), undefined);
+    assert.ok(!a.calls.some(call => call.method === 'thread/list'));
+    await a.state.tick({ uploadHistoryNow: true });
+    assert.ok(a.state.catalog('history', thread.id));
+  });
+});
+
+test('a failed ownership check keeps Sync now queued for the regular poll', async t => {
+  for (const minutes of [0, 10]) await t.test(minutes === 0 ? 'Immediate' : '10 minutes', async t => {
+    const f = fixture(t), { a } = f, thread = f.create(a);
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    a.history.setSyncInterval(minutes);
+    a.history.background = true;
+    t.after(() => a.history.close());
+    a.shared.before = async method => { if (method === 'history-owners') throw new Error('Ownership check unavailable'); };
+    await assert.rejects(a.state.tick({ uploadHistoryNow: true }), /Ownership check unavailable/);
+    assert.equal(a.history.timer, null);
+    assert.equal(a.history.requestedSyncKey, a.history.syncTargetKey);
+    assert.equal(a.state.catalog('history', thread.id), undefined);
+    a.shared.before = null;
+    now += 15000;
+    await a.state.tick();
+    assert.ok(a.state.catalog('history', thread.id));
+  });
+});
+
+test('handoff and explicit history retry bypass the background upload interval', async t => {
+  const f = fixture(t), { a, b } = f, first = f.create(a), second = f.create(a);
+  await a.history.tick();
+  const before = [first, second].map(thread => a.state.catalog('history', thread.id).digest);
+  a.history.setSyncInterval(10);
+  for (const thread of [first, second]) {
+    fs.appendFileSync(thread.path, encode([question(2, 'New local message')]));
+    a.history.observe(thread);
+  }
+  await b.history.request(first.id);
+  await a.history.tick();
+  await b.history.refresh();
+  assert.equal(b.history.owners.get(first.id).owner, b.shared.state.device);
+  assert.notEqual(a.state.catalog('history', first.id).digest, before[0]);
+  assert.equal(a.state.catalog('history', second.id).digest, before[1]);
+  a.history.retry(second.id);
+  await a.history.tick();
+  assert.notEqual(a.state.catalog('history', second.id).digest, before[1]);
+});
+
+test('a ready handoff completes before a due history scan and a failed scan is retried', async t => {
+  const f = fixture(t), { a, b } = f, source = f.create(a);
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  await a.history.tick();
+  a.history.setSyncInterval(10);
+  const pending = f.create(a);
+  const before = a.state.catalog('history', source.id).digest;
+  fs.appendFileSync(source.path, encode([question(2, 'New message before handoff')]));
+  await b.history.request(source.id);
+  a.connection.before = async method => { if (method === 'thread/list') throw new Error('Native list timed out'); };
+  now += 600000;
+  await assert.rejects(a.history.tick(), /Native list timed out/);
+  await b.history.refresh();
+  assert.equal(b.history.owners.get(source.id).owner, b.shared.state.device);
+  assert.notEqual(a.state.catalog('history', source.id).digest, before);
+  assert.equal(a.state.catalog('history', pending.id), undefined);
+  a.connection.before = null;
+  await a.history.tick();
+  assert.ok(a.state.catalog('history', pending.id));
+});
+
 test('a chosen workspace without an imported file can receive its first conversation snapshot', async t => {
   const { a, b, create } = fixture(t), source = create(a);
   await a.history.tick(); await b.state.tick();
@@ -580,7 +739,9 @@ test('failed history export observes its cooldown, retries queued entries after 
   assert.equal(reads(), attempts, 'already-queued failing histories must also respect the cooldown');
   now++; a.history.observe(thread); await a.history.tick();
   assert.equal(reads(), attempts + 1);
-  assert.equal(a.history.errors.get(thread.id).retryAt, now + 60000);
+  assert.equal(a.history.errors.get(thread.id).retryAt, now + 120000);
+  now += 60000; await a.history.tick();
+  assert.equal(reads(), attempts + 1, 'the repeated failure must back off');
   assert.equal(a.state.catalog('history', thread.id), undefined);
   fs.writeFileSync(thread.path, Buffer.concat([valid, Buffer.from(encode([question(2, 'Repaired native source')]))]));
   a.history.observe(thread); assert.equal(a.history.queue.has(thread.id), true);
@@ -588,6 +749,35 @@ test('failed history export observes its cooldown, retries queued entries after 
   assert.equal(a.history.errors.has(thread.id), false); assert.ok(a.state.catalog('history', thread.id));
   assert.equal(a.history.record(thread.id).stamp, a.history.stamp(thread.path));
   assert.equal(a.state.sync.error, null); assert.equal(a.state.status().historyErrors.some(error => error.id === thread.id), false);
+});
+
+test('background history authorization backs off until the source or explicit retry changes', async t => {
+  const f = fixture(t), { a } = f, thread = f.create(a);
+  await a.history.tick();
+  const now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const owner = a.history.owners.get(thread.id);
+  a.history.owners.set(thread.id, { ...owner, epoch: owner.epoch + 1 });
+  t.mock.method(a.history, 'refresh', async () => {});
+  const authorize = t.mock.method(a.history, 'authorizeLocal', async () => {
+    throw Object.assign(new Error('The synced history needs to load.'), { code: 'HISTORY_NOT_LOADED' });
+  });
+  a.history.observe(thread);
+  await a.history.tick();
+  const healthy = f.create(a, 'A new chat discovered during an unrelated cooldown');
+  a.history.background = true;
+  t.after(() => clearTimeout(a.history.timer));
+  await a.history.tick();
+  assert.equal(authorize.mock.callCount(), 1, 'an unchanged authorization failure must not resume every poll');
+  assert.ok(a.history.record(healthy.id), 'a cooldown-only queue must allow the scan to discover and export a new chat');
+  assert.equal(a.history.queue.has(thread.id), true);
+  assert.equal(a.history.timer, null, 'cooldown-only work must not rearm the fast scan');
+  a.history.background = false;
+  a.state.sync.state.entries[stateKey('history', machine, thread.id)].revision++;
+  await a.history.tick();
+  assert.equal(authorize.mock.callCount(), 2, 'a newer remote revision must bypass the background cooldown');
+  a.history.retry(thread.id);
+  await a.history.tick();
+  assert.equal(authorize.mock.callCount(), 3, 'an explicit retry must bypass the background cooldown');
 });
 
 test('five broken conversations awaiting handoff cannot starve the next healthy export during their cooldown', async t => {
@@ -688,6 +878,19 @@ test('a native turn becoming active during upload keeps ownership until a later 
   assert.equal(a.history.status().find(owner => owner.id === thread.id).owned, true);
   thread.status.type = 'idle'; a.shared.before = null; a.history.observe(thread); await a.history.tick();
   assert.equal(a.history.status().find(owner => owner.id === thread.id).owned, false);
+});
+
+test('a ready handoff completes before reading an unrelated conversation that fails', async t => {
+  const f = fixture(t), { a, b } = f, handoff = f.create(a), unrelated = f.create(a);
+  await a.history.tick();
+  await b.history.request(handoff.id);
+  fs.appendFileSync(unrelated.path, encode([question(2, 'Changed unrelated rollout')]));
+  a.connection.before = (method, params) => {
+    if (method === 'thread/read' && params.threadId === unrelated.id) throw new Error('Thread not found');
+  };
+  await assert.rejects(a.history.tick(), /Thread not found/);
+  await b.history.refresh();
+  assert.equal(b.history.owners.get(handoff.id).owner, b.shared.state.device);
 });
 
 test('native messages appended after export must upload before ownership can transfer', async t => {
@@ -1812,7 +2015,7 @@ test('a pending old export cannot replace the repaired native alias after repair
   const pause = gate(), source = thread.path, stat = fs.promises.stat; let reads = 0;
   t.mock.method(fs.promises, 'stat', async file => {
     const result = await stat(file);
-    if (file === source && ++reads === 3) { pause.begin(); await pause.held; }
+    if (file === source && ++reads === 2) { pause.begin(); await pause.held; }
     return result;
   });
   const publishing = a.history.export(thread, a.history.owners.get(thread.id));

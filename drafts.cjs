@@ -136,18 +136,21 @@ function registerDraftIpc(ipcMain, drafts, checkSender, onError = () => {}, chan
       checkSender(event);
       let value, stale = false, write;
       if (deferred || writeId !== undefined) {
-        if (operation !== 'save-draft' || target?.kind !== 'composer' || typeof writeId !== 'string' || !/^[a-f0-9-]{36}$/.test(writeId)) throw new Error('Invalid draft write.');
+        if (!(operation === 'save-draft' || operation === 'clear-draft' && !deferred) ||
+            !['composer', 'edit-message'].includes(target?.kind) || typeof writeId !== 'string' || !/^[a-f0-9-]{36}$/.test(writeId)) throw new Error('Invalid draft write.');
         const key = draftKey(target);
-        if (!autosaves.has(event.sender)) autosaves.set(event.sender, { cancelled: new Set(), last: null });
+        if (!autosaves.has(event.sender)) autosaves.set(event.sender, { cancelled: new Set(), last: new Map() });
         const writes = autosaves.get(event.sender);
+        const last = writes.last.get(target.kind);
         if (deferred) {
           if (writes.cancelled.delete(writeId)) return { value: false };
-          write = writes.last = { id: writeId, key };
-        } else if (writes.last?.id === writeId && writes.last.key === key) {
-          expected = writes.last.expected ?? expected;
-          writes.last = null;
+          write = { id: writeId, key };
+          writes.last.set(target.kind, write);
+        } else if (last?.id === writeId && last.key === key) {
+          expected = last.expected ?? expected;
+          writes.last.delete(target.kind);
         } else {
-          // A forced save can arrive before the pending asynchronous write.
+          // A forced save or clear can arrive before the pending asynchronous write.
           writes.cancelled.add(writeId);
         }
       }

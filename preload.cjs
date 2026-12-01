@@ -23,7 +23,7 @@ contextBridge.exposeInMainWorld('agent', {
   draftIndicators: (machine, ids) => ipcRenderer.invoke('draft-indicators', machine, ids),
   autosaveDraft: (target, patch, expected, writeId) => ipcRenderer.invoke('autosave-draft', target, patch, expected, writeId).then(draftResult),
   saveDraft: (target, patch, expected, writeId) => draftRequest('save-draft', target, patch, expected, writeId),
-  clearDraft: (target, expected) => draftRequest('clear-draft', target, undefined, expected),
+  clearDraft: (target, expected, writeId) => draftRequest('clear-draft', target, undefined, expected, writeId),
   moveDraft: (source, target) => draftRequest('move-draft', source, target),
   lastDraft: machine => draftRequest('last-draft', machine),
   editDrafts: threadId => ipcRenderer.invoke('edit-drafts', threadId),

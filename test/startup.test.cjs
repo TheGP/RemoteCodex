@@ -76,6 +76,41 @@ async function fixture(t, saved, ids = ['codex'], savedPreferences) {
   return { file, directory, attempts, adapters, connection, conversations, notifications, intervals, openedURLs, connectErrors, menus, copied, revealed, menuErrors, quit: () => app.emit('before-quit'), send: (name, ...args) => { const request = { ...event }; ipcMain.emit(name, request, ...args); return request.returnValue; }, request: (name, ...args) => handlers.get(name)(event, ...args) };
 }
 
+test('manual unpins log the saved conversation and message identities once after removal', async t => {
+  const f = await fixture(t);
+  const host = `user@sk-staging.${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.example`;
+  const { options: { machine } } = await f.request('connect', { mode: 'ssh', host, port: 22, cwd: '/remote' });
+  assert.ok(machine.length > 200);
+  const threadId = 'pinned-chat', turnId = 'saved-turn', itemId = 'saved-message';
+  const unpin = () => f.request('save-preferences', { messagePin: { machine, threadId, itemId, pinned: false } });
+  f.request('set-pin', threadId, true);
+  f.request('save-preferences', { messagePin: { machine, threadId, turnId, itemId, preview: 'Private message preview', pinned: true } });
+
+  const rename = fs.renameSync;
+  const failSaves = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === path.join(f.directory, 'pins.json') || to === path.join(f.directory, 'preferences.json')) throw new Error('Disk full');
+    return rename(from, to);
+  });
+  assert.throws(() => f.request('set-pin', threadId, false), /Disk full/);
+  assert.throws(unpin, /Disk full/);
+  failSaves.mock.restore();
+
+  for (let i = 0; i < 2; i++) {
+    f.request('set-pin', threadId, false);
+    unpin();
+  }
+  const logs = path.join(f.directory, 'logs');
+  const log = fs.readFileSync(path.join(logs, 'pins', 'diagnostics.log'), 'utf8');
+  assert.ok(!fs.readFileSync(path.join(logs, 'diagnostics.log'), 'utf8').includes('.unpinned'));
+  const removals = log.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(removals.every(entry => Number.isFinite(Date.parse(entry.at))));
+  assert.deepEqual(removals.map(({ at, ...entry }) => entry), [
+    { event: 'conversation.unpinned', machine, threadId },
+    { event: 'message.unpinned', machine, threadId, turnId, itemId }
+  ]);
+  assert.ok(!log.includes('Private message preview'));
+});
+
 test('file-link menu reveals existing local files and retains copy-only behavior for other links', async t => {
   const f = await fixture(t);
   const file = path.join(f.directory, 'local file.txt');

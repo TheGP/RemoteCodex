@@ -49,7 +49,9 @@ app.whenReady().then(async () => {
     });
   });
   app.on('before-quit', () => { for (const agent of agents.values()) agent.wakeLock.clear(); });
-  const diagnostic = new DiagnosticLog(path.join(app.getPath('userData'), 'logs'));
+  const logs = path.join(app.getPath('userData'), 'logs');
+  const diagnostic = new DiagnosticLog(logs);
+  const pinLog = new DiagnosticLog(path.join(logs, 'pins'), { maxBytes: 1024 * 1024, preserveMachineKey: true });
   diagnostic.write('app.started', { version: app.getVersion() });
   connection.on('diagnostic', entry => diagnostic.write(entry.event, entry.details));
   const diagnosticTimer = setInterval(() => { for (const agent of agents.values()) agent.diagnostics.check(); }, 15000); diagnosticTimer.unref();
@@ -73,7 +75,11 @@ app.whenReady().then(async () => {
   const drafts = new DraftStore(path.join(app.getPath('userData'), 'drafts'));
   const preferences = new PreferencesStore(path.join(app.getPath('userData'), 'preferences.json'));
   let interruptedRuns = [];
-  try { interruptedRuns = preferences.recoverInterruptedRuns(); }
+  let historySyncMinutes;
+  try {
+    interruptedRuns = preferences.recoverInterruptedRuns();
+    historySyncMinutes = preferences.read().historySyncMinutes;
+  }
   catch (error) { diagnostic.write('runs.recovery.failed', { error: error.message }); }
   function rememberRun(machine, provider, threadId, turnId) {
     const options = connection.launchOptions.find(option => option.provider === provider);
@@ -137,6 +143,7 @@ app.whenReady().then(async () => {
   }
   conversations.historyBlocked = id => editLocks.has(id) || scheduler.dispatching.has(id);
   conversations.history.background = true;
+  conversations.history.setSyncInterval(historySyncMinutes ?? 10);
   shared.resolveTask = task => conversations.scheduledTask(task);
   shared.beforeSend = id => conversations.history.begin(id);
   shared.afterSend = (id, reservation, result) => conversations.history.started(id, reservation, result);
@@ -232,7 +239,7 @@ app.whenReady().then(async () => {
     if (conversations.sync.running || conversations.history.running || conversations.history.importing.size || serverKey(sharingOptions(value)) !== shared.key && conversations.sync.pending()) throw new Error('Finish syncing conversation changes before changing the sync destination.');
     const result = await shared.configure(value); setImmediate(tickSchedules); return result;
   });
-  ipcMain.handle('sync-schedules', async event => { checkSender(event); await Promise.all([shared.tick(), conversations.tick()]); return shared.settings(); });
+  ipcMain.handle('sync-schedules', async event => { checkSender(event); await Promise.all([shared.tick(), conversations.tick({ uploadHistoryNow: true })]); return shared.settings(); });
   ipcMain.handle('scheduled-tasks', event => { checkSender(event); return shared.summaries(); });
   ipcMain.handle('schedule-message', (event, message, hours) => {
     checkSender(event);
@@ -292,10 +299,26 @@ app.whenReady().then(async () => {
       ), { ...saved, shortcuts });
       return conversations.visiblePreferences();
     }
-    const note = patch?.conversationNote, previousNote = note && (preferences.read().conversationNotes?.[note.machine]?.[note.threadId] || '');
+    const note = patch?.conversationNote, messagePin = patch?.messagePin;
+    const previous = note || messagePin?.pinned === false ? preferences.read() : null;
+    const previousNote = note && (previous.conversationNotes?.[note.machine]?.[note.threadId] || '');
+    const removedMessagePin = messagePin?.pinned === false
+      ? previous.messagePins?.[messagePin.machine]?.[messagePin.threadId]?.find?.(pin => pin.itemId === messagePin.itemId)
+      : null;
     const result = preferences.update(patch);
+    if (removedMessagePin) pinLog.write('message.unpinned', {
+      machine: messagePin.machine, threadId: messagePin.threadId, turnId: removedMessagePin.turnId, itemId: removedMessagePin.itemId
+    });
+    if (patch.historySyncMinutes !== undefined) {
+      conversations.history.setSyncInterval(result.historySyncMinutes);
+      setImmediate(() => conversations.tick().catch(error => conversations.sync.failed(error)));
+    }
     if (note) conversations.sync.capture('note', note.machine, note.threadId, result.conversationNotes[note.machine][note.threadId] || null, false, undefined, note.expected !== undefined && note.expected !== previousNote);
-    if (patch.messagePin) { const { machine, threadId, itemId, pinned, ...pin } = patch.messagePin; conversations.sync.capture('messagePin', machine, JSON.stringify([threadId, itemId]), pinned ? { itemId, ...pin } : null); }
+    if (messagePin) {
+      const { machine, threadId, itemId, pinned } = messagePin;
+      const pin = pinned ? result.messagePins[machine][threadId].find(value => value.itemId === itemId) : null;
+      conversations.sync.capture('messagePin', machine, JSON.stringify([threadId, itemId]), pin);
+    }
     if (patch.finishedThread) { const { machine, threadId, finished } = patch.finishedThread; conversations.sync.capture('finished', machine, threadId, finished); }
     if (patch.shortcuts !== undefined) conversations.sync.capture('shortcuts', 'access:local', 'shortcuts', result.shortcuts);
     return conversations.visiblePreferences(result);
@@ -349,7 +372,7 @@ app.whenReady().then(async () => {
     if (typeof href !== 'string' || !href.trim() || href.length > 8192 || /[\u0000-\u001f\u007f]/.test(href)) throw new Error('Invalid link.');
     const menuWindow = window;
     let target = href.trim(), reveal;
-    if (!/^https?:/i.test(target)) {
+    if (!/^(?:https?|codex):/i.test(target)) {
       const fileContext = fileLinkContext(context);
       const { file, line, column } = parseFileLink(target, fileContext.cwd);
       const mapped = fileContext.mapPath(file);
@@ -392,8 +415,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('set-pin', (event, threadId, pinned) => {
     checkSender(event);
     if (!connection.ready) throw new Error('Connect to a coding agent first.');
+    const removed = pinned === false && pins.get(settings).includes(threadId);
     const result = pins.set(settings, threadId, pinned);
-    conversations.sync.capture('pin', scheduleMachine(), threadId, pinned); return result;
+    const machine = scheduleMachine();
+    if (removed) pinLog.write('conversation.unpinned', { machine, threadId });
+    conversations.sync.capture('pin', machine, threadId, pinned); return result;
   });
   ipcMain.handle('choose-key', async event => {
     checkSender(event);
@@ -437,7 +463,10 @@ app.whenReady().then(async () => {
     }
     const rpcMachine = scheduleMachine(), rpcSession = connection.session, rpcSyncKey = shared.key;
     if (shared.enabled && params?.threadId) {
-      if (['thread/read', 'thread/turns/list', 'thread/items/read', 'thread/items/list', 'thread/fork'].includes(method)) await conversations.history.read(params.threadId, { refresh: refreshHistory });
+      if (['thread/read', 'thread/turns/list', 'thread/items/read', 'thread/items/list', 'thread/fork'].includes(method)) {
+        const threadId = method === 'thread/read' ? connection.threadIdentity('codex', params.threadId) : params.threadId;
+        await conversations.history.read(threadId, { refresh: refreshHistory });
+      }
       if (method === 'thread/archive') await conversations.history.verify(params.threadId, false, undefined, { loadHistory: false });
       else if (['thread/resume', 'turn/steer', 'turn/interrupt', 'thread/revert', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update'].includes(method)) await conversations.history.verify(params.threadId, method === 'turn/interrupt', method === 'turn/interrupt' ? params.turnId : undefined);
       if (connection.session !== rpcSession || scheduleMachine() !== rpcMachine || shared.key !== rpcSyncKey) throw new Error('Conversation connection changed. Try again.');
@@ -510,8 +539,20 @@ app.whenReady().then(async () => {
     if (method === 'thread/name/set') manualNames.add(JSON.stringify([settings.provider, settings.mode, settings.host, settings.port, params.threadId]));
     if (shared.enabled && method === 'project/list' && !params?.cursor) conversations.nativeProjects.clear();
     let result;
+    const searchPreview = context?.searchPreview;
+    let includeShared = !params?.cursor;
+    const searchContext = method === 'thread/list' && typeof params?.searchTerm === 'string' && Number.isSafeInteger(searchPreview)
+      ? { ...context, onSearchTitles: rows => {
+        if (event.sender.isDestroyed() || shared.key !== rpcSyncKey || scheduleMachine() !== rpcMachine || connection.session !== rpcSession) return;
+        try {
+          if (!includeShared && !rows.length) return;
+          const threads = conversations.threads(rows, params.projectId, params.searchTerm, { capture: false, includeShared });
+          includeShared = false;
+          if (threads.length) event.sender.send('notification', { method: 'thread/search/titles', params: { searchPreview, threads } });
+        } catch (error) { diagnostic.write('threads.search-preview.failed', { error: error.message }); }
+      } } : context;
     const reservation = params?.threadId && ['turn/start', 'review/start', 'thread/compact/start'].includes(method) ? await conversations.history.begin(params.threadId, method, { repairReasoning: method === 'turn/start' && context?.repairReasoning === true, ...(method === 'review/start' ? { delivery: params.delivery } : {}) }) : null;
-    try { result = await connection.call(method, params, undefined, context); }
+    try { result = await connection.call(method, params, undefined, searchContext); }
     catch (error) {
       if (reservation) {
         conversations.history.uncertain(params.threadId, reservation);

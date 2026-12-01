@@ -52,6 +52,25 @@ test('preparing a pending publication renews its image protection before expired
   assert.throws(() => f.request('blob-prepare', { hashes: ['../unsafe'] }), /Invalid attachment/);
 });
 
+test('preparing blobs rolls back all timestamp updates if one fails', t => {
+  const f = fixture(t), first = f.put(Buffer.from('first image')), second = f.put(Buffer.from('second image'));
+  const state = f.database.state, touch = state.touchBlob.bind(state), originalTime = f.clock.now;
+  const stamp = f.database.db.prepare('SELECT touched_at FROM sync_blob_usage WHERE hash=?');
+  const mock = t.mock.method(state, 'touchBlob', (id, now) => {
+    if (id === second) throw new Error('Storage write failed');
+    touch(id, now);
+  });
+  f.clock.now++;
+  assert.throws(() => f.request('blob-prepare', { hashes: [first, second] }), /Storage write failed/);
+  assert.equal(stamp.get(first).touched_at, originalTime);
+  assert.equal(stamp.get(second).touched_at, originalTime);
+  mock.mock.restore();
+  const missing = hash('missing image');
+  assert.deepEqual(f.request('blob-prepare', { hashes: [first, missing, second] }).missing, [missing]);
+  assert.equal(stamp.get(first).touched_at, f.clock.now);
+  assert.equal(stamp.get(second).touched_at, f.clock.now);
+});
+
 test('expired unreferenced data frees SQLite pages so a bounded database accepts later image uploads', t => {
   const f = fixture(t);
   f.database.db.exec('PRAGMA max_page_count=128');

@@ -147,14 +147,30 @@ test('a forced save supersedes an in-flight autosave in either IPC delivery orde
 
   for (const autosaveFirst of [true, false]) {
     const writeId = randomUUID(), expected = { text: 'Existing draft' };
+    const editor = { ...target, kind: 'edit-message', itemId: 'edited-turn' };
+    const editorWrite = randomUUID();
     store.save(target, expected);
+    store.save(editor, expected);
     const autosave = () => ipc.emit('autosave-draft', { sender }, target, { text: 'Earlier typing' }, expected, writeId);
-    if (autosaveFirst) autosave();
+    const autosaveEditor = () => ipc.emit('autosave-draft', { sender }, editor, { text: 'Earlier edit' }, expected, editorWrite);
+    if (autosaveFirst) { autosave(); autosaveEditor(); }
     const event = { sender };
     ipc.emit('save-draft', event, target, { text: 'Latest text on close' }, expected, writeId);
     assert.equal(event.returnValue.error, undefined);
-    if (!autosaveFirst) autosave();
+    ipc.emit('save-draft', event, editor, { text: 'Latest edit on close' }, expected, editorWrite);
+    assert.equal(event.returnValue.error, undefined);
+    if (!autosaveFirst) { autosave(); autosaveEditor(); }
     assert.equal(store.read(target).text, 'Latest text on close');
+    assert.equal(store.read(editor).text, 'Latest edit on close');
     assert.equal(captures.some(Boolean), false, 'The pending autosave looked like a remote draft edit');
+
+    const discardId = randomUUID(), editBaseline = { text: 'Latest edit on close' };
+    const pendingEdit = () => ipc.emit('autosave-draft', { sender }, editor, { text: 'Cancelled edit' }, editBaseline, discardId);
+    if (autosaveFirst) pendingEdit();
+    ipc.emit('clear-draft', event, editor, undefined, editBaseline, discardId);
+    assert.equal(event.returnValue.error, undefined);
+    if (!autosaveFirst) pendingEdit();
+    assert.equal(store.read(editor), null, 'The pending autosave restored a cancelled edit');
+    assert.equal(captures.some(Boolean), false);
   }
 });

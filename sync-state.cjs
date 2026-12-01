@@ -3,6 +3,7 @@ const path = require('node:path');
 
 const kinds = new Set(['pin', 'finished', 'messagePin', 'unread', 'completion', 'draft', 'project', 'thread', 'shortcuts', 'history', 'projectPath', 'note']);
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 1000 && !/[\x00-\x1f\x7f]/.test(value);
+const validMessagePinOrder = order => order === undefined || Number.isSafeInteger(order) && order >= 0;
 const stateKey = (kind, machine, id) => {
   if (!kinds.has(kind) || !validId(machine) || !machine.startsWith('access:') || !validId(id)) throw new Error('Invalid synced conversation identity.');
   return JSON.stringify([kind, machine, id]);
@@ -37,6 +38,8 @@ class StateDatabase {
     } finally {
       if (expanded) db.exec(`PRAGMA max_page_count=${Math.max(maximum, db.prepare('PRAGMA page_count').get().page_count)}`);
     }
+    this.blobExists = db.prepare('SELECT 1 FROM sync_blobs WHERE hash=?');
+    this.updateBlobUsage = db.prepare('INSERT INTO sync_blob_usage VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET touched_at=excluded.touched_at');
   }
   entry(row) { return row ? { ...row, value: JSON.parse(row.value) } : null; }
   get(key) { return this.entry(this.db.prepare('SELECT * FROM sync_entries WHERE key=?').get(key)); }
@@ -50,7 +53,7 @@ class StateDatabase {
     this.db.prepare("DELETE FROM sync_blob_usage WHERE hash<>'' AND hash NOT IN (SELECT hash FROM sync_blobs)").run();
     this.nextBlobGc = now + 60000;
   }
-  touchBlob(id, now) { this.db.prepare('INSERT INTO sync_blob_usage VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET touched_at=excluded.touched_at').run(id, now); }
+  touchBlob(id, now) { this.updateBlobUsage.run(id, now); }
   request(method, args, owner, now = Date.now()) {
     if (method.startsWith('history-')) {
       if (!validId(args.machine) || !args.machine.startsWith('access:')) throw new Error('Invalid conversation machine.');
@@ -90,7 +93,7 @@ class StateDatabase {
       if (!Array.isArray(args.hashes) || args.hashes.length > 500 || args.hashes.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) throw new Error('Invalid attachment identities.');
       const missing = [];
       for (const id of args.hashes) {
-        if (this.db.prepare('SELECT 1 FROM sync_blobs WHERE hash=?').get(id)) this.touchBlob(id, now);
+        if (this.blobExists.get(id)) this.touchBlob(id, now);
         else missing.push(id);
       }
       this.collectBlobs(now); return { missing };
@@ -134,6 +137,7 @@ class StateDatabase {
           return { ...op, key, receipt };
         }
         if (['pin', 'finished', 'unread'].includes(op.kind) && typeof op.value !== 'boolean' && op.value !== null) throw new Error('Invalid synced marker.');
+        if (op.kind === 'messagePin' && !validMessagePinOrder(op.value?.pinOrder)) throw new Error('Invalid synced bookmark order.');
         if (op.kind === 'projectPath') {
           let identity;
           try { identity = JSON.parse(op.id); } catch { throw new Error('Invalid shared project folder identity.'); }
@@ -143,13 +147,13 @@ class StateDatabase {
         if (op.kind === 'note' && op.value !== null && (typeof op.value !== 'string' || !op.value.trim() || op.value.length > 4000 || op.value.includes('\0'))) throw new Error('Invalid synced conversation note.');
         if (op.kind === 'completion' && op.value !== null && !['completed', 'failed'].includes(op.value?.status || op.value)) throw new Error('Invalid synced completion.');
         if (op.value && op.kind === 'draft') for (const image of op.value.images || []) {
-          if (!/^[a-f0-9]{64}$/.test(image.hash) || !this.db.prepare('SELECT 1 FROM sync_blobs WHERE hash=?').get(image.hash)) throw new Error('Upload draft attachments before publishing the draft.');
+          if (!/^[a-f0-9]{64}$/.test(image.hash) || !this.blobExists.get(image.hash)) throw new Error('Upload draft attachments before publishing the draft.');
         }
         if (op.kind === 'history') {
           const access = this.db.prepare('SELECT * FROM sync_owners WHERE machine=? AND id=?').get(op.machine, op.id);
           if (!access || access.owner !== owner || !op.value || op.value.epoch !== access.epoch) throw new Error('Conversation is owned by another computer.');
           if (!Array.isArray(op.value.blobs) || op.value.blobs.length > 628 || !/^[a-f0-9]{64}$/.test(op.value.digest)) throw new Error('Invalid conversation snapshot.');
-          for (const blob of op.value.blobs) if (!/^[a-f0-9]{64}$/.test(blob.hash) || !this.db.prepare('SELECT 1 FROM sync_blobs WHERE hash=?').get(blob.hash)) throw new Error('Upload conversation history before publishing it.');
+          for (const blob of op.value.blobs) if (!/^[a-f0-9]{64}$/.test(blob.hash) || !this.blobExists.get(blob.hash)) throw new Error('Upload conversation history before publishing it.');
         }
         return { ...op, key, receipt: null };
       });
@@ -197,4 +201,4 @@ class StateDatabase {
     throw new Error('Unsupported conversation sync operation.');
   }
 }
-module.exports = { StateDatabase, stateKey, hash, blobGraceMs };
+module.exports = { StateDatabase, stateKey, hash, blobGraceMs, validMessagePinOrder };

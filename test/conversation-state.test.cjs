@@ -373,7 +373,7 @@ test('real local pin, message-pin, unread, completion and shortcut stores receiv
   assert.deepEqual(b.pins.get(b.options), ['shared-chat']);
   const prefs = b.preferences.read();
   assert.deepEqual(prefs.conversationStates[machine], { unread: ['shared-chat'], completions: { 'shared-chat': 'completed' } });
-  assert.deepEqual(prefs.messagePins[machine]['shared-chat'], [{ itemId: pin.itemId, turnId: pin.turnId, preview: pin.preview }]);
+  assert.deepEqual(prefs.messagePins[machine]['shared-chat'], a.preferences.read().messagePins[machine]['shared-chat']);
   assert.deepEqual(prefs.shortcuts, shortcuts);
   b.state.sync.capture('pin', machine, 'shared-chat', false);
   b.state.sync.capture('messagePin', machine, JSON.stringify(['shared-chat', pin.itemId]), null);
@@ -385,6 +385,53 @@ test('real local pin, message-pin, unread, completion and shortcut stores receiv
   assert.deepEqual(cleared.conversationStates[machine], { unread: [], completions: {} });
   assert.equal(cleared.messagePins[machine]?.['shared-chat'], undefined);
   assert.deepEqual(a.calls, []); assert.deepEqual(b.calls, []);
+});
+
+test('a re-pin moves to the front on an offline peer and keeps its position after restart', async t => {
+  const { a, b } = fixture(t), threadId = 'shared-chat';
+  const save = (itemId, pinned = true) => {
+    const saved = a.preferences.update({ messagePin: { machine, threadId, itemId, turnId: 'turn-' + itemId, preview: itemId, pinned } });
+    const pin = pinned ? saved.messagePins[machine][threadId].find(value => value.itemId === itemId) : null;
+    a.state.sync.capture('messagePin', machine, JSON.stringify([threadId, itemId]), pin);
+    return pin;
+  };
+  const order = ({ preferences }) => preferences.read().messagePins[machine][threadId].toReversed().map(pin => pin.itemId);
+  await a.state.tick();
+  const first = save('first'); save('second');
+  await a.state.tick(); await b.state.tick();
+  assert.deepEqual(order(b), ['second', 'first']);
+  save('first', false);
+  await a.state.tick();
+  const rePinned = save('first');
+  assert.ok(rePinned.pinId && rePinned.pinId !== first.pinId);
+  await a.state.tick(); await b.state.tick();
+  for (const client of [a, b]) {
+    assert.deepEqual(order(client), ['first', 'second']);
+    client.restart();
+    await client.state.tick();
+    assert.deepEqual(order(client), ['first', 'second']);
+  }
+  // Both actions can also be combined in the outbox before either reaches the server.
+  save('second', false); save('second');
+  await a.state.tick(); await b.state.tick();
+  assert.deepEqual(order(a), ['second', 'first']);
+  assert.deepEqual(order(b), ['second', 'first']);
+});
+
+test('a malformed legacy bookmark rank does not stall the next sync entry', async t => {
+  const { b } = fixture(t), threadId = 'shared-chat';
+  const id = JSON.stringify([threadId, 'item']);
+  const entries = [
+    { kind: 'messagePin', machine, id, key: stateKey('messagePin', machine, id), revision: 1, value: { itemId: 'item', turnId: 'turn', preview: 'Bookmark', pinOrder: 'invalid' } },
+    { kind: 'note', machine, id: threadId, key: stateKey('note', machine, threadId), revision: 2, value: 'Keep syncing' }
+  ];
+  const call = b.shared.bridge.call;
+  b.shared.bridge.call = (method, args) => method === 'state-pull' && args.cursor === 0 ? { entries, cursor: 2, more: false } : call(method, args);
+  await b.state.sync.tick();
+  const prefs = b.preferences.read();
+  assert.deepEqual(prefs.messagePins[machine][threadId], [{ itemId: 'item', turnId: 'turn', preview: 'Bookmark' }]);
+  assert.equal(prefs.conversationNotes[machine][threadId], 'Keep syncing');
+  assert.equal(b.state.sync.state.cursor, 2);
 });
 
 test('shared drafts and image attachments use the receiving computer\'s mapped root and clear safely', async t => {

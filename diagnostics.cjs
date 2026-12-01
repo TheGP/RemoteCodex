@@ -2,7 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
-const fields = new Set(['provider', 'source', 'machine', 'threadId', 'turnId', 'method', 'requestId', 'queueLength', 'queueCount', 'paused', 'phase', 'reason', 'error', 'connected', 'owned', 'working', 'steer', 'delayHours', 'status', 'willRetry', 'durationMs', 'version', 'level', 'module', 'idleMs', 'firstOutputMs', 'pendingRequests', 'count', 'pid', 'exitCode', 'signal']);
+const fields = new Set(['provider', 'source', 'machine', 'threadId', 'turnId', 'itemId', 'method', 'requestId', 'queueLength', 'queueCount', 'paused', 'phase', 'reason', 'error', 'connected', 'owned', 'working', 'steer', 'delayHours', 'status', 'willRetry', 'durationMs', 'version', 'level', 'module', 'idleMs', 'firstOutputMs', 'pendingRequests', 'count', 'pid', 'exitCode', 'signal']);
+const machineKey = /^access:(?:provider=[a-z][a-z0-9-]{0,63}:)?(?:local|[a-zA-Z0-9_][a-zA-Z0-9_.@:\[\]-]*:[1-9]\d{0,4})$/;
 
 function stderrDiagnostic(line) {
   line = line.replace(/\x1b\[[0-9;]*m/g, '');
@@ -102,13 +103,14 @@ function redact(value) {
 }
 
 class DiagnosticLog {
-  constructor(directory, { maxBytes = MAX_LOG_BYTES, report = console.error } = {}) {
+  constructor(directory, { maxBytes = MAX_LOG_BYTES, report = console.error, preserveMachineKey = false } = {}) {
     if (!Number.isInteger(maxBytes) || maxBytes < 512 || maxBytes > MAX_LOG_BYTES) throw new Error('Invalid diagnostic log size.');
     this.directory = directory;
     this.file = path.join(directory, 'diagnostics.log');
     this.previous = path.join(directory, 'diagnostics.1.log');
     this.partBytes = Math.floor(maxBytes / 2);
     this.report = report;
+    this.preserveMachineKey = preserveMachineKey;
     this.warned = false;
   }
 
@@ -118,7 +120,10 @@ class DiagnosticLog {
       const safe = {};
       if (details && typeof details === 'object') for (const [key, value] of Object.entries(details)) {
         if (!fields.has(key)) continue;
-        if (typeof value === 'string') safe[key] = redact(value).slice(0, key === 'error' ? 2048 : 200);
+        if (typeof value === 'string') {
+          safe[key] = key === 'machine' && this.preserveMachineKey && machineKey.test(value)
+            ? value : redact(value).slice(0, key === 'error' ? 2048 : 200);
+        }
         else if (typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) safe[key] = value;
       }
       const record = { at: new Date().toISOString(), event, ...safe };
