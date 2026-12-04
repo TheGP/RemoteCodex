@@ -33,7 +33,7 @@ Use the exact SSH host value and port from the desktop's shared-server profile f
 
 Start with `systemctl --user enable --now remote-codex-android`. Enable systemd linger for the server account if schedules must run during logout.
 
-On the phone, enter the host, port, and SSH username. To use an existing key for that account, tap **Import SSH private key** and choose the key file. Enter its passphrase if it is encrypted. The app encrypts those credentials on the phone and uses the default companion paths above.
+On the phone, enter the host, port, and SSH username. To use an existing key for that account, tap **Import SSH private key** and choose the key file. Enter its passphrase if it is encrypted. The app saves the encrypted credentials after SSH authentication succeeds. It runs `remote-codex-android` if that launcher is on the server's PATH. Otherwise it uses `node` from the PATH and the default companion paths above.
 
 To use a phone-generated key, tap **Copy public key** and add it to the account's `authorized_keys` using a separate entry. Set the command and paths for that account:
 

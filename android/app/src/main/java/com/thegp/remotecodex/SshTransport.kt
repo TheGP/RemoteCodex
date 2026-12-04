@@ -6,6 +6,7 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchAlgoNegoFailException
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
@@ -25,10 +26,12 @@ import android.security.keystore.KeyProperties
 
 internal const val maxRequestBytes = 1024 * 1024
 private const val maxResponseBytes = 16 * 1024 * 1024
-private const val companionCommand = "exec /bin/sh -c 'exec /usr/local/bin/node \"\$HOME/.local/share/remote-codex-android/app/android/companion/relay.cjs\" \"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}/remote-codex-android/control.sock\"'"
+private const val companionCommand = "exec /bin/sh -c 'export PATH=\"\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
+    "if command -v remote-codex-android >/dev/null 2>&1; then exec remote-codex-android; fi; " +
+    "exec node \"\$HOME/.local/share/remote-codex-android/app/android/companion/relay.cjs\" \"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}/remote-codex-android/control.sock\"'"
 
 internal data class ImportedKey(val privateKey: String, val passphrase: String?)
-internal class UntrustedServer(val fingerprint: String) : Exception("Confirm the SSH server’s identity.")
+internal class UntrustedServer(val fingerprint: String, val legacyFingerprint: Boolean) : Exception("Confirm the SSH server’s identity.")
 internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String, val importedKey: ImportedKey? = null, val legacyFingerprint: Boolean = false) {
     fun validate() {
         require(host.matches(Regex("[A-Za-z0-9_.:\\[\\]-]{1,253}")) && !host.startsWith("-")) { "Enter the server hostname or IP." }
@@ -115,9 +118,11 @@ internal class PairingKey(context: Context) {
     }
 }
 
-internal class SshTransport(private val profile: Profile, identity: PairingKey) {
+internal class SshTransport(private val profile: Profile, configureIdentity: (JSch) -> Unit) {
     private val client = JSch()
-    private val session: Session
+    private var session: Session
+    var legacyFingerprint = profile.legacyFingerprint
+        private set
     private var channel: ChannelExec? = null
     private var output: OutputStream? = null
     private var observedFingerprint: String? = null
@@ -138,25 +143,39 @@ internal class SshTransport(private val profile: Profile, identity: PairingKey) 
             override fun getHostKey(): Array<HostKey> = emptyArray()
             override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
-        session = client.getSession(profile.user, profile.host.removeSurrounding("[", "]"), profile.port)
-        session.setConfig("StrictHostKeyChecking", "yes")
-        session.setConfig("PreferredAuthentications", "publickey")
-        if (profile.legacyFingerprint) {
-            // Preserve the host key negotiation used before Android supported Ed25519.
-            session.setConfig("server_host_key", JSch.getConfig("server_host_key").split(',').filterNot { it.startsWith("ssh-ed25519") }.joinToString(","))
+        session = createSession()
+        configureIdentity(client)
+    }
+
+    private fun createSession(): Session = client.getSession(profile.user, profile.host.removeSurrounding("[", "]"), profile.port).apply {
+        setConfig("StrictHostKeyChecking", "yes")
+        setConfig("PreferredAuthentications", "publickey")
+        if (legacyFingerprint) {
+            // Prefer the host key types the previous Android version could pin.
+            setConfig("server_host_key", JSch.getConfig("server_host_key").split(',').filterNot { it.startsWith("ssh-ed25519") }.joinToString(","))
         }
-        session.serverAliveInterval = 15000
-        session.serverAliveCountMax = 2
-        identity.configure(client, profile.importedKey)
+        serverAliveInterval = 15000
+        serverAliveCountMax = 2
+    }
+
+    fun authenticate() {
+        try {
+            try { session.connect(12000) }
+            catch (failure: JSchAlgoNegoFailException) {
+                if (!legacyFingerprint || failure.algorithmName != "server_host_key") throw failure
+                legacyFingerprint = false
+                session = createSession()
+                session.connect(12000)
+            }
+        } catch (failure: JSchException) {
+            val actual = observedFingerprint
+            if (actual != null && actual != profile.fingerprint) throw UntrustedServer(actual, legacyFingerprint)
+            throw failure
+        }
     }
 
     fun open(onLine: (String) -> Unit, onClosed: () -> Unit) {
-        try { session.connect(12000) }
-        catch (failure: JSchException) {
-            val actual = observedFingerprint
-            if (actual != null && actual != profile.fingerprint) throw UntrustedServer(actual)
-            throw failure
-        }
+        authenticate()
         val exec = session.openChannel("exec") as ChannelExec
         channel = exec
         exec.setPty(false)

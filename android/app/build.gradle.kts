@@ -26,6 +26,11 @@ android {
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("githubRelease")
     }
 
+    buildTypes.getByName("release") {
+        isMinifyEnabled = true
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -37,17 +42,10 @@ kotlin {
 }
 
 val rendererRoot = rootProject.projectDir.parentFile
-val launcherResources = tasks.register<Sync>("stageLauncherResources") {
-    into(layout.buildDirectory.dir("generated/launcher"))
-    from(rendererRoot.resolve("assets/icon.png")) {
-        into("drawable-nodpi")
-        rename { "remote_codex_launcher.png" }
-    }
-}
 val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
     into(layout.buildDirectory.dir("generated/renderer"))
     from(rendererRoot) {
-        include("index.html", "style.css", "renderer.js", "path-mapping.js", "assets/icon.png", "assets/completion.wav",
+        include("index.html", "style.css", "renderer.js", "path-mapping.js", "assets/completion.wav",
             "node_modules/marked/lib/marked.umd.js", "node_modules/dompurify/dist/purify.min.js")
         filesMatching("index.html") {
             filter { line: String ->
@@ -64,11 +62,10 @@ val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
 }
 
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/renderer"))
-android.sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/launcher"))
-tasks.named("preBuild").configure { dependsOn(rendererAssets, launcherResources) }
+tasks.named("preBuild").configure { dependsOn(rendererAssets) }
 
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
-    implementation("com.github.mwiede:jsch:2.28.0")
+    implementation("com.github.mwiede:jsch:2.28.9")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 }

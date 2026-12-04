@@ -104,21 +104,30 @@ class MainActivity : Activity() {
             fingerprint, importedKey, fingerprint.isNotEmpty() && profileStore.getBoolean("legacy-fingerprint", true))
     }
 
-    private fun confirmHost(profile: Profile, fingerprint: String) {
-        if (!foreground || isDestroyed || pairing || trustDialog != null || loadProfile() != profile) return
+    private fun saveProfile(profile: Profile) {
+        profileStore.edit().putString("host", profile.host).putString("user", profile.user).putInt("port", profile.port)
+            .putString("fingerprint", profile.fingerprint).putString("imported-key", profile.importedKey?.privateKey)
+            .putString("key-passphrase", profile.importedKey?.passphrase).putBoolean("legacy-fingerprint", profile.legacyFingerprint).apply()
+    }
+
+    private fun sshTransport(profile: Profile) = SshTransport(profile) { pairingKey.configure(it, profile.importedKey) }
+
+    private fun confirmHost(profile: Profile, host: UntrustedServer, onCancel: () -> Unit = {}, onTrust: (Profile) -> Unit) {
+        if (!foreground || isDestroyed || trustDialog != null) { onCancel(); return }
+        val fingerprint = host.fingerprint
         val changed = profile.fingerprint.isNotEmpty()
         val message = if (changed) "The identity of ${profile.host}:${profile.port} changed. Verify the new fingerprint with your server before trusting it.\n\nPrevious\n${profile.fingerprint}\n\nNew\n$fingerprint"
             else "Confirm the SSH fingerprint for ${profile.host}:${profile.port}.\n\n$fingerprint"
+        var trusted = false
         val dialog = AlertDialog.Builder(this).setTitle(if (changed) "SSH server identity changed" else "Trust this SSH server?")
             .setMessage(message).setNegativeButton("Cancel", null)
-            .setPositiveButton("Trust and connect") { _, _ ->
-                if (loadProfile() == profile) {
-                    profileStore.edit().putString("fingerprint", fingerprint).apply()
-                    web.reload()
-                }
-            }.create()
+            .setPositiveButton("Trust and connect") { _, _ -> trusted = true }.create()
         trustDialog = dialog
-        dialog.setOnDismissListener { trustDialog = null }
+        dialog.setOnDismissListener {
+            trustDialog = null
+            if (trusted && foreground && !isDestroyed) onTrust(profile.copy(fingerprint = fingerprint, legacyFingerprint = host.legacyFingerprint))
+            else onCancel()
+        }
         dialog.show()
     }
 
@@ -172,7 +181,7 @@ class MainActivity : Activity() {
                     try {
                         check(foreground) { "Open the app to connect." }
                         transport?.close()
-                        next = SshTransport(options, pairingKey)
+                        next = sshTransport(options)
                         val session = next
                         transport = session
                         session.open({ line ->
@@ -185,7 +194,14 @@ class MainActivity : Activity() {
                         next?.close()
                         transport = null
                         answer(reply, id, error = failure.message ?: "Could not connect to the SSH server.")
-                        if (failure is UntrustedServer) runOnUiThread { confirmHost(options, failure.fingerprint) }
+                        if (failure is UntrustedServer) runOnUiThread {
+                            if (!pairing && loadProfile() == options) confirmHost(options, failure) { trusted ->
+                                if (loadProfile() == options) {
+                                    saveProfile(trusted)
+                                    web.reload()
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -316,6 +332,45 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null).setNeutralButton("Copy public key", null).setPositiveButton("Connect", null).create()
         dialog.setOnDismissListener { passphrase.text.clear(); keySelected = null; pairing = false }
         dialog.show()
+        val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun enablePairingFields(enabled: Boolean) {
+            connect.isEnabled = enabled
+            chooseKey.isEnabled = enabled
+            phoneKey.isEnabled = enabled
+        }
+        fun checkConnection(profile: Profile, file: Uri? = null, password: ByteArray = byteArrayOf()) {
+            worker.execute {
+                var candidate = profile
+                val result = runCatching {
+                    try {
+                        if (file != null) candidate = profile.copy(importedKey = importKey(file, password))
+                    } finally { password.fill(0) }
+                    val session = sshTransport(candidate)
+                    try {
+                        session.authenticate()
+                        candidate.copy(legacyFingerprint = session.legacyFingerprint)
+                    } finally { session.close() }
+                }
+                runOnUiThread {
+                    if (!dialog.isShowing || isDestroyed) return@runOnUiThread
+                    result.onSuccess { saved ->
+                        saveProfile(saved)
+                        worker.execute { val previous = transport; transport = null; previous?.close() }
+                        dialog.dismiss()
+                        web.reload()
+                    }.onFailure { failure ->
+                        if (failure is UntrustedServer) {
+                            confirmHost(candidate, failure, { enablePairingFields(true) }) { trusted ->
+                                if (dialog.isShowing) checkConnection(trusted)
+                            }
+                        } else {
+                            keyStatus.text = failure.message ?: "Could not connect to the SSH server."
+                            enablePairingFields(true)
+                        }
+                    }
+                }
+            }
+        }
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             worker.execute {
                 val key = runCatching { pairingKey.publicKey() }
@@ -326,7 +381,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        connect.setOnClickListener {
             val nextHost = host.text.toString().trim()
             val nextUser = user.text.toString().trim()
             val nextPort = port.text.toString().toIntOrNull() ?: 0
@@ -340,33 +395,8 @@ class MainActivity : Activity() {
                 keyStatus.text = "Import a key for this SSH account or use the phone’s generated key."
                 return@setOnClickListener
             }
-            val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            connect.isEnabled = false
-            chooseKey.isEnabled = false
-            phoneKey.isEnabled = false
-            val password = passphrase.text.toString().toByteArray()
-            worker.execute {
-                val result = runCatching {
-                    if (file == null) next else next.copy(importedKey = importKey(file, password))
-                }
-                password.fill(0)
-                runOnUiThread {
-                    if (!dialog.isShowing || isDestroyed) return@runOnUiThread
-                    result.onSuccess { saved ->
-                        profileStore.edit().putString("host", saved.host).putString("user", saved.user).putInt("port", saved.port)
-                            .putString("fingerprint", saved.fingerprint).putString("imported-key", saved.importedKey?.privateKey)
-                            .putString("key-passphrase", saved.importedKey?.passphrase).putBoolean("legacy-fingerprint", saved.legacyFingerprint).apply()
-                        worker.execute { val previous = transport; transport = null; previous?.close() }
-                        dialog.dismiss()
-                        web.reload()
-                    }.onFailure { error ->
-                        keyStatus.text = if (error is IllegalArgumentException) error.message else "Could not import the private key."
-                        connect.isEnabled = true
-                        chooseKey.isEnabled = true
-                        phoneKey.isEnabled = true
-                    }
-                }
-            }
+            enablePairingFields(false)
+            checkConnection(next, file, passphrase.text.toString().toByteArray())
         }
     }
 }
