@@ -13,7 +13,7 @@ import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.EOFException
+import java.io.IOException
 import java.io.OutputStream
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -27,6 +27,7 @@ import android.security.keystore.KeyProperties
 internal const val maxRequestBytes = 1024 * 1024
 internal const val maxPrivateKeyBytes = 64 * 1024
 private const val maxResponseBytes = 16 * 1024 * 1024
+private const val maxCompanionErrorBytes = 4096
 private const val companionCommand = "exec /bin/sh -c 'export PATH=\"\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
     "if command -v remote-codex-android >/dev/null 2>&1; then exec remote-codex-android; fi; " +
     "exec node \"\$HOME/.local/share/remote-codex-android/app/android/companion/relay.cjs\" \"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}/remote-codex-android/control.sock\"'"
@@ -48,6 +49,22 @@ internal data class Profile(val host: String, val user: String, val port: Int, v
         require(port in 1..65535) { "Enter an SSH port from 1 to 65535." }
         require(fingerprint.isEmpty() || fingerprint.matches(Regex("SHA256:[A-Za-z0-9+/]{43}"))) { "Invalid server fingerprint." }
     }
+}
+
+private class CompanionErrors : OutputStream() {
+    private val bytes = ByteArrayOutputStream()
+
+    @Synchronized override fun write(value: Int) {
+        if (bytes.size() < maxCompanionErrorBytes) bytes.write(value)
+    }
+
+    @Synchronized override fun write(value: ByteArray, offset: Int, length: Int) {
+        bytes.write(value, offset, minOf(length, maxCompanionErrorBytes - bytes.size()))
+    }
+
+    @Synchronized fun lines(): List<String> = bytes.toString("UTF-8").replace(Regex("\\u001b\\[[0-?]*[ -/]*[@-~]"), "")
+        .lineSequence().map { line -> line.filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }.trim() }
+        .filter { it.isNotEmpty() }.toList()
 }
 
 internal class PairingKey(context: Context) {
@@ -184,22 +201,29 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
         }
     }
 
-    fun open(onLine: (String) -> Unit, onClosed: () -> Unit) {
+    fun open(onLine: (String) -> Unit, onClosed: (String) -> Unit) {
         authenticate()
         val exec = session.openChannel("exec") as ChannelExec
         channel = exec
+        val errors = CompanionErrors()
         exec.setPty(false)
         exec.setCommand(if (profile.importedKey != null) companionCommand else "remote-codex-android")
+        exec.setErrStream(errors)
         val input = BufferedInputStream(exec.inputStream)
         output = exec.outputStream
-        exec.connect(12000)
+        try { exec.connect(12000) }
+        catch (failure: JSchException) {
+            throw IOException("SSH connected, but the Android companion command could not start. ${failure.message.orEmpty()}".trim(), failure)
+        }
         Thread({
-            try {
+            var receivedLine = false
+            val failure = try {
                 val line = ByteArrayOutputStream()
                 while (true) {
                     val byte = input.read()
-                    if (byte == -1) throw EOFException()
+                    if (byte == -1) break
                     if (byte == 10) {
+                        receivedLine = true
                         onLine(line.toString("UTF-8"))
                         line.reset()
                     } else {
@@ -207,9 +231,24 @@ internal class SshTransport(private val profile: Profile, configureIdentity: (JS
                         line.write(byte)
                     }
                 }
-            } catch (_: Exception) {
-                onClosed()
-            } finally { input.close() }
+                null
+            } catch (failure: Exception) { failure }
+            val details = errors.lines()
+            val message = when {
+                details.any { "Android companion is unavailable" in it } ->
+                    "SSH connected, but the Android companion socket is unavailable. Run systemctl --user status remote-codex-android on the server."
+                details.any { "Cannot find module" in it && "/android/companion/relay.cjs" in it } ->
+                    "SSH connected, but the Android companion relay is missing. Install the Remote Codex Android companion for this SSH account."
+                else -> {
+                    val summary = if (receivedLine) "The Android companion connection closed."
+                        else "SSH connected, but the Android companion closed before responding."
+                    val explanation = details.take(4).joinToString("\n").take(800).ifBlank { failure?.message.orEmpty() }
+                        .ifBlank { if (exec.exitStatus > 0) "Remote command exited with code ${exec.exitStatus}." else "" }
+                        .ifBlank { if (receivedLine) "" else "Run systemctl --user status remote-codex-android on the server." }
+                    if (explanation.isEmpty()) summary else "$summary\n$explanation"
+                }
+            }
+            try { onClosed(message) } finally { input.close() }
         }, "remote-codex-ssh-reader").apply { isDaemon = true }.start()
     }
 

@@ -8,6 +8,7 @@
   const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: false };
   let profile = read('android-profile', { mode: 'ssh', sharedServer: true, host: 'Shared Codex server', port: 22, cwd: '/', machine: 'access:android-unpaired', agents: [agent] });
   let sequence = 0, connected = false, active = true, attempted = false, configured = false, metadataTask = null, connectTask = null;
+  let disconnectReason = null;
   const callbacks = new Map();
   const maxInFlight = 12;
   const maxRequestBytes = 1024 * 1024;
@@ -78,6 +79,9 @@
     });
   };
   const disconnected = message => {
+    if (disconnectReason !== null) return;
+    message ||= 'The Android companion connection closed.';
+    disconnectReason = message;
     for (const call of waiting) call.reject(Object.assign(new Error(message), { requestNotSent: true }));
     waiting.clear();
     connected = false;
@@ -102,6 +106,7 @@
     clearTimeout(callback.timer);
     if (message.error) {
       const error = requestFailure(message.error, callback.sending && (message.deliveryUnknown || /timed out|disconnected|connection changed/i.test(message.error)));
+      if (message.deliveryUnknown) error.deliveryUnknown = true;
       if (message.requestNotSent) error.requestNotSent = true;
       callback.reject(error);
     }
@@ -139,10 +144,13 @@
   const connect = () => {
     if (!configured || !active) return Promise.resolve({ connected: false, options: profile });
     if (connectTask) return connectTask;
+    disconnectReason = null;
     connectTask = (async () => {
       attempted = true;
       await request('app/connect');
+      if (disconnectReason !== null) throw new Error(disconnectReason);
       const server = await request('initialize', { protocol: 1 });
+      if (disconnectReason !== null) throw new Error(disconnectReason);
       if (!active) throw new Error('Open the app to connect.');
       profile = server;
       write('android-profile', server);
@@ -154,7 +162,11 @@
         emit({ method: 'scheduler/updated', params: {} });
       }, 500);
       return { connected: true, options: server };
-    })().finally(() => { connectTask = null; });
+    })().catch(error => {
+      if (error.deliveryUnknown && disconnectReason !== null) throw new Error(disconnectReason);
+      if (!error.deliveryUnknown) disconnectReason ??= error.message;
+      throw error;
+    }).finally(() => { connectTask = null; });
     return connectTask;
   };
 

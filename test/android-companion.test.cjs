@@ -224,6 +224,49 @@ function mobileBridge(sent, storage = new Map()) {
   return { bridge, window };
 }
 
+test('Android preserves the companion startup failure across SSH channel closure', async () => {
+  const sent = [], notices = [];
+  const { bridge, window } = mobileBridge(sent);
+  const receive = value => bridge.onmessage({ data: JSON.stringify(value) });
+  const close = message => receive({ notification: { method: 'connection/closed', params: { message } } });
+  window.agent.onNotification(message => notices.push(message.params.message));
+  const settings = window.agent.settings();
+  receive({ id: sent.at(-1).id, result: { configured: true } });
+  await settings;
+
+  const first = window.agent.connect();
+  assert.equal(sent.at(-1).method, 'app/connect');
+  const missing = 'SSH connected, but the Android companion relay is missing.';
+  receive({ id: sent.at(-1).id, result: true });
+  close(missing);
+  close('The Android companion connection closed.');
+  await assert.rejects(first, error => error.message === missing);
+  assert.equal(sent.some(request => request.method === 'initialize'), false);
+  assert.deepEqual(notices, [missing]);
+
+  const retry = window.agent.connect();
+  receive({ id: sent.at(-1).id, result: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.at(-1).method, 'initialize');
+  receive({ id: sent.at(-1).id, error: 'Could not connect to the Codex daemon.' });
+  await assert.rejects(retry, /Could not connect to the Codex daemon/);
+  close('The Android companion connection closed.');
+  assert.deepEqual(notices, [missing]);
+
+  for (const closeBeforeRejection of [false, true]) {
+    const interrupted = window.agent.connect();
+    receive({ id: sent.at(-1).id, result: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.at(-1).method, 'initialize');
+    receive({ id: sent.at(-1).id, error: 'Already closed', deliveryUnknown: true });
+    if (closeBeforeRejection) close(missing);
+    await assert.rejects(interrupted, { message: closeBeforeRejection ? missing : 'Already closed' });
+    if (!closeBeforeRejection) close(missing);
+    close('The Android companion connection closed.');
+  }
+  assert.deepEqual(notices, [missing, missing, missing]);
+});
+
 test('Android drains a burst in order and abandons unsent requests on disconnect', async () => {
   const sent = [];
   const { bridge, window } = mobileBridge(sent);

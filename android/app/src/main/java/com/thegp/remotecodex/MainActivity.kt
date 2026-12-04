@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private val profileStore by lazy { getSharedPreferences("server-profile", MODE_PRIVATE) }
     private val pairingKey by lazy { PairingKey(this) }
     private var transport: SshTransport? = null
+    private var transportError: String? = null
     private var pairing = false
     private var keySelected: ((Uri) -> Unit)? = null
     private var trustDialog: AlertDialog? = null
@@ -179,13 +180,14 @@ class MainActivity : Activity() {
                     try {
                         check(foreground) { "Open the app to connect." }
                         transport?.close()
+                        transportError = null
                         next = sshTransport(options)
                         val session = next
                         transport = session
                         session.open({ line ->
                             if (!worker.isShutdown) worker.execute { if (transport === session) post(reply, line) }
-                        }, {
-                            if (!worker.isShutdown) worker.execute { if (transport === session) disconnect(reply) }
+                        }, { message ->
+                            if (!worker.isShutdown) worker.execute { if (transport === session) disconnect(reply, message) }
                         })
                         answer(reply, id, true)
                     } catch (failure: Exception) {
@@ -205,7 +207,7 @@ class MainActivity : Activity() {
             }
             else -> worker.execute {
                 try {
-                    val session = transport ?: error("Connect to the shared server first.")
+                    val session = transport ?: error(transportError ?: "Connect to the shared server first.")
                     session.send(value)
                 } catch (failure: IOException) {
                     answer(reply, id, error = failure.message ?: "SSH write interrupted.", deliveryUnknown = true)
@@ -225,11 +227,13 @@ class MainActivity : Activity() {
         runOnUiThread { if (!isDestroyed) reply.postMessage(text) }
     }
 
-    private fun disconnect(reply: JavaScriptReplyProxy) {
+    private fun disconnect(reply: JavaScriptReplyProxy, message: String) {
         val previous = transport
         transport = null
+        transportError = message
         previous?.close()
-        post(reply, """{"notification":{"method":"connection/closed","params":{"message":"Disconnected from the shared server."}}}""")
+        post(reply, JSONObject().put("notification", JSONObject().put("method", "connection/closed")
+            .put("params", JSONObject().put("message", message))).toString())
     }
 
     override fun onStart() {
