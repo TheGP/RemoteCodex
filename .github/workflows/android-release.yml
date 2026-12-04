@@ -53,6 +53,14 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: node --test test/android-companion.test.cjs
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platforms;android-36 build-tools;35.0.0'
       - name: Build and verify signed APK
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
@@ -63,9 +71,6 @@ jobs:
           REMOTE_CODEX_ANDROID_KEY_PASSWORD: ${{ secrets.REMOTE_CODEX_ANDROID_KEY_PASSWORD }}
         run: |
           test -n "$ANDROID_KEYSTORE_B64"
-          export JAVA_HOME="$JAVA_HOME_17_X64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
           export REMOTE_CODEX_ANDROID_KEYSTORE="$RUNNER_TEMP/remote-codex-signing.jks"
           umask 077
           trap 'rm -f "$REMOTE_CODEX_ANDROID_KEYSTORE"' EXIT

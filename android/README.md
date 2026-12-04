@@ -31,13 +31,17 @@ Create `~/.config/remote-codex-android/config.json` with private permissions:
 
 Use the exact SSH host value and port from the desktop's shared-server profile for the sync identity. On the phone, enter a DNS name or address the phone can actually reach. Set `database` to the desktop's existing sync database when the disposable test passes.
 
-Start with `systemctl --user enable --now remote-codex-android`. Enable systemd linger for the server account if schedules must run during logout. Copy the phone's public key from the pairing screen and add it to that account's `authorized_keys` using a separate entry. Set the command and paths for that account:
+Start with `systemctl --user enable --now remote-codex-android`. Enable systemd linger for the server account if schedules must run during logout.
+
+On the phone, enter the host, port, and SSH username. To use an existing key for that account, tap **Import SSH private key** and choose the key file. Enter its passphrase if it is encrypted. The app encrypts those credentials on the phone and uses the default companion paths above.
+
+To use a phone-generated key, tap **Copy public key** and add it to the account's `authorized_keys` using a separate entry. Set the command and paths for that account:
 
 ```text
 restrict,command="/usr/local/bin/node /home/user/.local/share/remote-codex-android/app/android/companion/relay.cjs /run/user/1000/remote-codex-android/control.sock" ssh-rsa PHONE_PUBLIC_KEY
 ```
 
-Enter the SSH host's trusted SHA-256 fingerprint on the phone. The companion listens on a private Unix socket. The SSH key can be revoked by removing its separate entry.
+On the first connection, the app displays the server's SSH fingerprint. Confirm it to connect. The app remembers it and prompts again if the server's SSH identity changes. The companion listens on a private Unix socket. A phone-generated key can be revoked by removing its `authorized_keys` entry.
 
 ## Server schedule delivery
 

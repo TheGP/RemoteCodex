@@ -6,6 +6,7 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
@@ -24,13 +25,16 @@ import android.security.keystore.KeyProperties
 
 internal const val maxRequestBytes = 1024 * 1024
 private const val maxResponseBytes = 16 * 1024 * 1024
+private const val companionCommand = "exec /bin/sh -c 'exec /usr/local/bin/node \"\$HOME/.local/share/remote-codex-android/app/android/companion/relay.cjs\" \"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}/remote-codex-android/control.sock\"'"
 
-internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String) {
+internal data class ImportedKey(val privateKey: String, val passphrase: String?)
+internal class UntrustedServer(val fingerprint: String) : Exception("Confirm the SSH server’s identity.")
+internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String, val importedKey: ImportedKey? = null, val legacyFingerprint: Boolean = false) {
     fun validate() {
         require(host.matches(Regex("[A-Za-z0-9_.:\\[\\]-]{1,253}")) && !host.startsWith("-")) { "Enter the server hostname or IP." }
         require(user.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"))) { "Enter the SSH username." }
         require(port in 1..65535) { "Enter an SSH port from 1 to 65535." }
-        require(fingerprint.matches(Regex("SHA256:[A-Za-z0-9+/]{43}"))) { "Enter the server's trusted SHA256 fingerprint." }
+        require(fingerprint.isEmpty() || fingerprint.matches(Regex("SHA256:[A-Za-z0-9+/]{43}"))) { "Invalid server fingerprint." }
     }
 }
 
@@ -64,7 +68,42 @@ internal class PairingKey(context: Context) {
         } finally { pair.dispose() }
     }
 
-    fun configure(client: JSch) {
+    private fun seal(raw: ByteArray): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey())
+        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(cipher.doFinal(raw), Base64.NO_WRAP)
+    }
+
+    private fun unseal(value: String): ByteArray {
+        val (iv, sealed) = value.split(':', limit = 2)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
+        return cipher.doFinal(Base64.decode(sealed, Base64.NO_WRAP))
+    }
+
+    fun importKey(raw: ByteArray, passphrase: ByteArray): ImportedKey {
+        val key = try { KeyPair.load(JSch(), raw, null) }
+        catch (_: JSchException) { throw IllegalArgumentException("Choose a valid SSH private key file.") }
+        try {
+            val encrypted = key.isEncrypted
+            require(!encrypted || passphrase.isNotEmpty() && key.decrypt(passphrase)) { "Enter the private key’s passphrase." }
+            return ImportedKey(seal(raw), if (encrypted) seal(passphrase) else null)
+        } finally { key.dispose() }
+    }
+
+    fun configure(client: JSch, importedKey: ImportedKey?) {
+        if (importedKey != null) {
+            val raw = unseal(importedKey.privateKey)
+            var passphrase: ByteArray? = null
+            try {
+                passphrase = importedKey.passphrase?.let(::unseal)
+                client.addIdentity("Remote Codex Android", raw, null, passphrase)
+            } finally {
+                raw.fill(0)
+                passphrase?.fill(0)
+            }
+            return
+        }
         publicKey()
         val sealed = Base64.decode(prefs.getString("sealed", null) ?: error("Missing phone SSH key."), Base64.NO_WRAP)
         val iv = Base64.decode(prefs.getString("iv", null) ?: error("Missing phone SSH key metadata."), Base64.NO_WRAP)
@@ -76,11 +115,12 @@ internal class PairingKey(context: Context) {
     }
 }
 
-internal class SshTransport(profile: Profile, identity: PairingKey) {
+internal class SshTransport(private val profile: Profile, identity: PairingKey) {
     private val client = JSch()
     private val session: Session
     private var channel: ChannelExec? = null
     private var output: OutputStream? = null
+    private var observedFingerprint: String? = null
 
     init {
         profile.validate()
@@ -88,6 +128,7 @@ internal class SshTransport(profile: Profile, identity: PairingKey) {
             override fun check(host: String, key: ByteArray): Int {
                 val hash = MessageDigest.getInstance("SHA-256").digest(key)
                 val actual = "SHA256:" + Base64.encodeToString(hash, Base64.NO_WRAP or Base64.NO_PADDING)
+                observedFingerprint = actual
                 return if (MessageDigest.isEqual(actual.toByteArray(), profile.fingerprint.toByteArray())) HostKeyRepository.OK else HostKeyRepository.CHANGED
             }
             override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
@@ -97,20 +138,29 @@ internal class SshTransport(profile: Profile, identity: PairingKey) {
             override fun getHostKey(): Array<HostKey> = emptyArray()
             override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
-        identity.configure(client)
         session = client.getSession(profile.user, profile.host.removeSurrounding("[", "]"), profile.port)
         session.setConfig("StrictHostKeyChecking", "yes")
         session.setConfig("PreferredAuthentications", "publickey")
+        if (profile.legacyFingerprint) {
+            // Preserve the host key negotiation used before Android supported Ed25519.
+            session.setConfig("server_host_key", JSch.getConfig("server_host_key").split(',').filterNot { it.startsWith("ssh-ed25519") }.joinToString(","))
+        }
         session.serverAliveInterval = 15000
         session.serverAliveCountMax = 2
+        identity.configure(client, profile.importedKey)
     }
 
     fun open(onLine: (String) -> Unit, onClosed: () -> Unit) {
-        session.connect(12000)
+        try { session.connect(12000) }
+        catch (failure: JSchException) {
+            val actual = observedFingerprint
+            if (actual != null && actual != profile.fingerprint) throw UntrustedServer(actual)
+            throw failure
+        }
         val exec = session.openChannel("exec") as ChannelExec
         channel = exec
         exec.setPty(false)
-        exec.setCommand("remote-codex-android")
+        exec.setCommand(if (profile.importedKey != null) companionCommand else "remote-codex-android")
         val input = BufferedInputStream(exec.inputStream)
         output = exec.outputStream
         exec.connect(12000)

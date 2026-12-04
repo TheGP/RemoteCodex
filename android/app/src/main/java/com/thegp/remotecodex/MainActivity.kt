@@ -15,6 +15,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -33,6 +34,8 @@ import java.util.concurrent.Executors
 private const val assetHost = "appassets.androidplatform.net"
 private const val assetOrigin = "https://" + assetHost
 private const val appPage = assetOrigin + "/assets/index.html"
+private const val selectKeyRequest = 1
+private const val maxKeyFileBytes = 64 * 1024
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -41,6 +44,8 @@ class MainActivity : Activity() {
     private val pairingKey by lazy { PairingKey(this) }
     private var transport: SshTransport? = null
     private var pairing = false
+    private var keySelected: ((Uri) -> Unit)? = null
+    private var trustDialog: AlertDialog? = null
     @Volatile private var foreground = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -91,8 +96,51 @@ class MainActivity : Activity() {
 
     private fun loadProfile(): Profile? {
         val host = profileStore.getString("host", null) ?: return null
+        val importedKey = profileStore.getString("imported-key", null)?.let {
+            ImportedKey(it, profileStore.getString("key-passphrase", null))
+        }
+        val fingerprint = profileStore.getString("fingerprint", "").orEmpty()
         return Profile(host, profileStore.getString("user", "")!!, profileStore.getInt("port", 22),
-            profileStore.getString("fingerprint", "")!!)
+            fingerprint, importedKey, fingerprint.isNotEmpty() && profileStore.getBoolean("legacy-fingerprint", true))
+    }
+
+    private fun confirmHost(profile: Profile, fingerprint: String) {
+        if (!foreground || isDestroyed || pairing || trustDialog != null || loadProfile() != profile) return
+        val changed = profile.fingerprint.isNotEmpty()
+        val message = if (changed) "The identity of ${profile.host}:${profile.port} changed. Verify the new fingerprint with your server before trusting it.\n\nPrevious\n${profile.fingerprint}\n\nNew\n$fingerprint"
+            else "Confirm the SSH fingerprint for ${profile.host}:${profile.port}.\n\n$fingerprint"
+        val dialog = AlertDialog.Builder(this).setTitle(if (changed) "SSH server identity changed" else "Trust this SSH server?")
+            .setMessage(message).setNegativeButton("Cancel", null)
+            .setPositiveButton("Trust and connect") { _, _ ->
+                if (loadProfile() == profile) {
+                    profileStore.edit().putString("fingerprint", fingerprint).apply()
+                    web.reload()
+                }
+            }.create()
+        trustDialog = dialog
+        dialog.setOnDismissListener { trustDialog = null }
+        dialog.show()
+    }
+
+    private fun importKey(file: Uri, passphrase: ByteArray): ImportedKey {
+        val raw = ByteArray(maxKeyFileBytes + 1)
+        var key: ByteArray? = null
+        try {
+            val size = contentResolver.openInputStream(file)?.use { input ->
+                var length = 0
+                while (length < raw.size) {
+                    val read = input.read(raw, length, raw.size - length)
+                    if (read < 0) break
+                    length += read
+                }
+                length
+            } ?: error("Could not read the private key file.")
+            require(size <= maxKeyFileBytes) { "The private key file is too large." }
+            return pairingKey.importKey(raw.copyOf(size).also { key = it }, passphrase)
+        } finally {
+            raw.fill(0)
+            key?.fill(0)
+        }
     }
 
     private fun onMessage(value: String, reply: JavaScriptReplyProxy) {
@@ -137,6 +185,7 @@ class MainActivity : Activity() {
                         next?.close()
                         transport = null
                         answer(reply, id, error = failure.message ?: "Could not connect to the SSH server.")
+                        if (failure is UntrustedServer) runOnUiThread { confirmHost(options, failure.fingerprint) }
                     }
                 }
             }
@@ -193,9 +242,16 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        trustDialog?.dismiss()
         if (::web.isInitialized) web.destroy()
         worker.shutdown()
         super.onDestroy()
+    }
+
+    @Deprecated("Uses the platform file picker result on Activity")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == selectKeyRequest && resultCode == RESULT_OK) data?.data?.let { keySelected?.invoke(it) }
     }
 
     private fun showPairing() {
@@ -221,12 +277,44 @@ class MainActivity : Activity() {
         val host = field("Server host or IP", profile?.host.orEmpty(), text)
         val user = field("SSH username", profile?.user.orEmpty(), text)
         val port = field("SSH port", (profile?.port ?: 22).toString(), InputType.TYPE_CLASS_NUMBER)
-        val fingerprint = field("Trusted server SHA256 fingerprint", profile?.fingerprint.orEmpty(), text)
-        fields.addView(TextView(this).apply { this.text = "Add this phone’s public key to the server using the companion’s restricted SSH command." })
+        var importedFile: Uri? = null
+        var keepKey = profile?.importedKey != null
+        val keyStatus = TextView(this).apply { this.text = if (keepKey) "Using saved private key" else "Using this phone’s generated key" }
+        fields.addView(keyStatus)
+        val chooseKey = Button(this).apply { this.text = "Import SSH private key" }
+        fields.addView(chooseKey)
+        val phoneKey = Button(this).apply { this.text = "Use phone’s generated key" }
+        fields.addView(phoneKey)
+        val passphrase = EditText(this).apply {
+            hint = "Private key passphrase (if encrypted)"
+            contentDescription = hint
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = ViewGroup.IMPORTANT_FOR_AUTOFILL_NO
+            visibility = ViewGroup.GONE
+        }
+        fields.addView(passphrase)
+        keySelected = { uri ->
+            importedFile = uri
+            keyStatus.text = "New private key selected"
+            passphrase.visibility = ViewGroup.VISIBLE
+        }
+        chooseKey.setOnClickListener {
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            @Suppress("DEPRECATION")
+            startActivityForResult(picker, selectKeyRequest)
+        }
+        phoneKey.setOnClickListener {
+            importedFile = null
+            keepKey = false
+            keyStatus.text = "Using this phone’s generated key"
+            passphrase.text.clear()
+            passphrase.visibility = ViewGroup.GONE
+        }
         val dialog = AlertDialog.Builder(this).setTitle("Shared Codex server")
             .setView(ScrollView(this).apply { addView(fields) })
             .setNegativeButton("Cancel", null).setNeutralButton("Copy public key", null).setPositiveButton("Connect", null).create()
-        dialog.setOnDismissListener { pairing = false }
+        dialog.setOnDismissListener { passphrase.text.clear(); keySelected = null; pairing = false }
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             worker.execute {
@@ -234,19 +322,51 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     key.onSuccess {
                         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("SSH public key", it))
-                    }.onFailure { fingerprint.error = "Could not generate the phone's SSH key." }
+                    }.onFailure { keyStatus.text = "Could not generate the phone’s SSH key." }
                 }
             }
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val next = Profile(host.text.toString().trim(), user.text.toString().trim(),
-                port.text.toString().toIntOrNull() ?: 0, fingerprint.text.toString().trim())
-            try { next.validate() } catch (error: Exception) { fingerprint.error = error.message; return@setOnClickListener }
-            profileStore.edit().putString("host", next.host).putString("user", next.user).putInt("port", next.port)
-                .putString("fingerprint", next.fingerprint).apply()
-            worker.execute { val previous = transport; transport = null; previous?.close() }
-            dialog.dismiss()
-            web.reload()
+            val nextHost = host.text.toString().trim()
+            val nextUser = user.text.toString().trim()
+            val nextPort = port.text.toString().toIntOrNull() ?: 0
+            val previousServer = profile?.takeIf { it.host == nextHost && it.port == nextPort }
+            val file = importedFile
+            val storedKey = previousServer?.takeIf { keepKey && it.user == nextUser }?.importedKey
+            val next = Profile(nextHost, nextUser, nextPort, previousServer?.fingerprint.orEmpty(), storedKey,
+                previousServer?.legacyFingerprint == true)
+            try { next.validate() } catch (error: Exception) { keyStatus.text = error.message; return@setOnClickListener }
+            if (file == null && keepKey && storedKey == null) {
+                keyStatus.text = "Import a key for this SSH account or use the phone’s generated key."
+                return@setOnClickListener
+            }
+            val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            connect.isEnabled = false
+            chooseKey.isEnabled = false
+            phoneKey.isEnabled = false
+            val password = passphrase.text.toString().toByteArray()
+            worker.execute {
+                val result = runCatching {
+                    if (file == null) next else next.copy(importedKey = importKey(file, password))
+                }
+                password.fill(0)
+                runOnUiThread {
+                    if (!dialog.isShowing || isDestroyed) return@runOnUiThread
+                    result.onSuccess { saved ->
+                        profileStore.edit().putString("host", saved.host).putString("user", saved.user).putInt("port", saved.port)
+                            .putString("fingerprint", saved.fingerprint).putString("imported-key", saved.importedKey?.privateKey)
+                            .putString("key-passphrase", saved.importedKey?.passphrase).putBoolean("legacy-fingerprint", saved.legacyFingerprint).apply()
+                        worker.execute { val previous = transport; transport = null; previous?.close() }
+                        dialog.dismiss()
+                        web.reload()
+                    }.onFailure { error ->
+                        keyStatus.text = if (error is IllegalArgumentException) error.message else "Could not import the private key."
+                        connect.isEnabled = true
+                        chooseKey.isEnabled = true
+                        phoneKey.isEnabled = true
+                    }
+                }
+            }
         }
     }
 }

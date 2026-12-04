@@ -37,6 +37,13 @@ kotlin {
 }
 
 val rendererRoot = rootProject.projectDir.parentFile
+val launcherResources = tasks.register<Sync>("stageLauncherResources") {
+    into(layout.buildDirectory.dir("generated/launcher"))
+    from(rendererRoot.resolve("assets/icon.png")) {
+        into("drawable-nodpi")
+        rename { "remote_codex_launcher.png" }
+    }
+}
 val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
     into(layout.buildDirectory.dir("generated/renderer"))
     from(rendererRoot) {
@@ -57,9 +64,11 @@ val rendererAssets = tasks.register<Sync>("stageRendererAssets") {
 }
 
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/renderer"))
-tasks.named("preBuild").configure { dependsOn(rendererAssets) }
+android.sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/launcher"))
+tasks.named("preBuild").configure { dependsOn(rendererAssets, launcherResources) }
 
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("com.github.mwiede:jsch:2.28.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 }
