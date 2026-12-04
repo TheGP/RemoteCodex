@@ -9,8 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebChromeClient
@@ -35,7 +37,6 @@ private const val assetHost = "appassets.androidplatform.net"
 private const val assetOrigin = "https://" + assetHost
 private const val appPage = assetOrigin + "/assets/index.html"
 private const val selectKeyRequest = 1
-private const val maxKeyFileBytes = 64 * 1024
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -131,9 +132,8 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun importKey(file: Uri, passphrase: ByteArray): ImportedKey {
-        val raw = ByteArray(maxKeyFileBytes + 1)
-        var key: ByteArray? = null
+    private fun readPrivateKey(file: Uri): ByteArray {
+        val raw = ByteArray(maxPrivateKeyBytes + 1)
         try {
             val size = contentResolver.openInputStream(file)?.use { input ->
                 var length = 0
@@ -144,11 +144,9 @@ class MainActivity : Activity() {
                 }
                 length
             } ?: error("Could not read the private key file.")
-            require(size <= maxKeyFileBytes) { "The private key file is too large." }
-            return pairingKey.importKey(raw.copyOf(size).also { key = it }, passphrase)
+            return raw.copyOf(size)
         } finally {
             raw.fill(0)
-            key?.fill(0)
         }
     }
 
@@ -299,8 +297,22 @@ class MainActivity : Activity() {
         fields.addView(keyStatus)
         val chooseKey = Button(this).apply { this.text = "Import SSH private key" }
         fields.addView(chooseKey)
+        val pasteKey = Button(this).apply { this.text = "Paste SSH private key" }
+        fields.addView(pasteKey)
         val phoneKey = Button(this).apply { this.text = "Use phone’s generated key" }
         fields.addView(phoneKey)
+        val pastedKey = EditText(this).apply {
+            hint = "SSH private key"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            transformationMethod = PasswordTransformationMethod.getInstance()
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = ViewGroup.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+            minLines = 3
+            maxLines = 5
+            visibility = ViewGroup.GONE
+        }
+        fields.addView(pastedKey)
         val passphrase = EditText(this).apply {
             hint = "Private key passphrase (if encrypted)"
             contentDescription = hint
@@ -312,6 +324,9 @@ class MainActivity : Activity() {
         fields.addView(passphrase)
         keySelected = { uri ->
             importedFile = uri
+            pastedKey.text.clear()
+            pastedKey.visibility = ViewGroup.GONE
+            passphrase.text.clear()
             keyStatus.text = "New private key selected"
             passphrase.visibility = ViewGroup.VISIBLE
         }
@@ -320,31 +335,56 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(picker, selectKeyRequest)
         }
+        pasteKey.setOnClickListener {
+            importedFile = null
+            keyStatus.text = "Using pasted private key"
+            passphrase.text.clear()
+            passphrase.visibility = ViewGroup.VISIBLE
+            pastedKey.visibility = ViewGroup.VISIBLE
+            pastedKey.requestFocus()
+            pastedKey.selectAll()
+            pastedKey.onTextContextMenuItem(android.R.id.pasteAsPlainText)
+        }
         phoneKey.setOnClickListener {
             importedFile = null
             keepKey = false
             keyStatus.text = "Using this phone’s generated key"
+            pastedKey.text.clear()
+            pastedKey.visibility = ViewGroup.GONE
             passphrase.text.clear()
             passphrase.visibility = ViewGroup.GONE
         }
         val dialog = AlertDialog.Builder(this).setTitle("Shared Codex server")
             .setView(ScrollView(this).apply { addView(fields) })
             .setNegativeButton("Cancel", null).setNeutralButton("Copy public key", null).setPositiveButton("Connect", null).create()
-        dialog.setOnDismissListener { passphrase.text.clear(); keySelected = null; pairing = false }
+        dialog.setOnDismissListener {
+            pastedKey.text.clear()
+            passphrase.text.clear()
+            keySelected = null
+            pairing = false
+        }
         dialog.show()
         val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         fun enablePairingFields(enabled: Boolean) {
             connect.isEnabled = enabled
             chooseKey.isEnabled = enabled
+            pasteKey.isEnabled = enabled
+            pastedKey.isEnabled = enabled
+            passphrase.isEnabled = enabled
             phoneKey.isEnabled = enabled
         }
-        fun checkConnection(profile: Profile, file: Uri? = null, password: ByteArray = byteArrayOf()) {
+        fun checkConnection(profile: Profile, file: Uri? = null, pasted: ByteArray? = null, password: ByteArray = byteArrayOf()) {
             worker.execute {
                 var candidate = profile
                 val result = runCatching {
+                    var raw = pasted
                     try {
-                        if (file != null) candidate = profile.copy(importedKey = importKey(file, password))
-                    } finally { password.fill(0) }
+                        if (file != null) raw = readPrivateKey(file)
+                        if (raw != null) candidate = profile.copy(importedKey = pairingKey.importKey(raw, password))
+                    } finally {
+                        raw?.fill(0)
+                        password.fill(0)
+                    }
                     val session = sshTransport(candidate)
                     try {
                         session.authenticate()
@@ -387,16 +427,24 @@ class MainActivity : Activity() {
             val nextPort = port.text.toString().toIntOrNull() ?: 0
             val previousServer = profile?.takeIf { it.host == nextHost && it.port == nextPort }
             val file = importedFile
+            val usePastedKey = pastedKey.visibility == ViewGroup.VISIBLE
             val storedKey = previousServer?.takeIf { keepKey && it.user == nextUser }?.importedKey
             val next = Profile(nextHost, nextUser, nextPort, previousServer?.fingerprint.orEmpty(), storedKey,
                 previousServer?.legacyFingerprint == true)
             try { next.validate() } catch (error: Exception) { keyStatus.text = error.message; return@setOnClickListener }
-            if (file == null && keepKey && storedKey == null) {
+            if (file == null && !usePastedKey && keepKey && storedKey == null) {
                 keyStatus.text = "Import a key for this SSH account or use the phone’s generated key."
                 return@setOnClickListener
             }
+            val pasted = if (usePastedKey) {
+                try { encodePastedPrivateKey(pastedKey.text) }
+                catch (failure: IllegalArgumentException) {
+                    pastedKey.error = failure.message
+                    return@setOnClickListener
+                }
+            } else null
             enablePairingFields(false)
-            checkConnection(next, file, passphrase.text.toString().toByteArray())
+            checkConnection(next, file, pasted, passphrase.text.toString().toByteArray())
         }
     }
 }

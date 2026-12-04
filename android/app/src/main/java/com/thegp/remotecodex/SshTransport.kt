@@ -25,6 +25,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 
 internal const val maxRequestBytes = 1024 * 1024
+internal const val maxPrivateKeyBytes = 64 * 1024
 private const val maxResponseBytes = 16 * 1024 * 1024
 private const val companionCommand = "exec /bin/sh -c 'export PATH=\"\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
     "if command -v remote-codex-android >/dev/null 2>&1; then exec remote-codex-android; fi; " +
@@ -32,6 +33,14 @@ private const val companionCommand = "exec /bin/sh -c 'export PATH=\"\$PATH:/usr
 
 internal data class ImportedKey(val privateKey: String, val passphrase: String?)
 internal class UntrustedServer(val fingerprint: String, val legacyFingerprint: Boolean) : Exception("Confirm the SSH server’s identity.")
+
+internal fun encodePastedPrivateKey(text: CharSequence): ByteArray {
+    val key = text.trim().removePrefix("\uFEFF").trim()
+    require(key.isNotEmpty()) { "Paste an SSH private key." }
+    require(key.length < maxPrivateKeyBytes) { "The private key is too large." }
+    return "$key\n".toByteArray()
+}
+
 internal data class Profile(val host: String, val user: String, val port: Int, val fingerprint: String, val importedKey: ImportedKey? = null, val legacyFingerprint: Boolean = false) {
     fun validate() {
         require(host.matches(Regex("[A-Za-z0-9_.:\\[\\]-]{1,253}")) && !host.startsWith("-")) { "Enter the server hostname or IP." }
@@ -85,8 +94,9 @@ internal class PairingKey(context: Context) {
     }
 
     fun importKey(raw: ByteArray, passphrase: ByteArray): ImportedKey {
+        require(raw.size <= maxPrivateKeyBytes) { "The private key is too large." }
         val key = try { KeyPair.load(JSch(), raw, null) }
-        catch (_: JSchException) { throw IllegalArgumentException("Choose a valid SSH private key file.") }
+        catch (_: JSchException) { throw IllegalArgumentException("Enter a valid SSH private key.") }
         try {
             val encrypted = key.isEncrypted
             require(!encrypted || passphrase.isNotEmpty() && key.decrypt(passphrase)) { "Enter the private key’s passphrase." }
