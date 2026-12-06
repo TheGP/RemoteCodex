@@ -258,8 +258,8 @@ class AgentPool extends EventEmitter {
       const results = await Promise.allSettled(entries.map(async ([id, connection]) => this.result(id, method, await connection.call(method, params, timeout))));
       if (this.session !== session) throw new Error('The agent connections changed.');
       const errors = results.flatMap((result, index) => result.status === 'rejected' ? [this.failure(entries[index][0], method, result.reason)] : []);
-      if (results.length && errors.length === results.length) throw results[0].reason;
-      return { data: results.flatMap(result => result.status === 'fulfilled' ? result.value.data || [] : []), nextCursor: null, ...(errors.length ? { errors } : {}) };
+      if (results.length && errors.length === results.length) throw Object.assign(results[0].reason, { providerErrors: errors });
+      return { data: results.flatMap(result => result.status === 'fulfilled' ? result.value.data || [] : []), nextCursor: null, providers: entries.map(([id]) => id), ...(errors.length ? { errors } : {}) };
     }
     const provider = this.providerFor(params, context), connection = this.connectionFor(provider);
     const requestedThreadId = params.threadId;
@@ -268,7 +268,7 @@ class AgentPool extends EventEmitter {
     const native = this.nativeParams(provider, params); delete native.provider;
     const result = this.result(provider, method, await connection.call(method, native, timeout));
     if (canonicalThreadId !== requestedThreadId && result?.thread?.id === canonicalThreadId) result.requestedThreadId = requestedThreadId;
-    return result;
+    return ['thread/list', 'project/list'].includes(method) ? { ...result, providers: [provider] } : result;
   }
   async list(method, params, timeout, onSearchTitles) {
     const projectProvider = method === 'thread/list' && params.projectId ? agentTarget(params.projectId, 'project').provider : null;
@@ -280,9 +280,12 @@ class AgentPool extends EventEmitter {
     if (codex) entries.push([historySource, codex]);
     if (entries.length === 1 && method !== 'project/list' && !projectProvider && !filterFolders && !String(params.cursor || '').startsWith('agents:')) {
       const [id, connection] = entries[0];
-      const result = this.result(id, method, await connection.call(method, params, timeout));
+      let response;
+      try { response = await connection.call(method, params, timeout); }
+      catch (error) { throw Object.assign(error, { providerErrors: [this.failure(id, method, error)] }); }
+      const result = this.result(id, method, response);
       if (method === 'thread/list' && params.searchTerm) onSearchTitles?.(result.data);
-      return result;
+      return { ...result, providers: [id] };
     }
     const signature = JSON.stringify([method, { ...params, cursor: undefined }, entries.map(([id]) => id)]);
     let previous = params.cursor ? this.pages.get(params.cursor) : null;
@@ -290,7 +293,7 @@ class AgentPool extends EventEmitter {
     const state = previous ? { ...previous, buffers: new Map([...previous.buffers].map(([id, values]) => [id, [...values]])), cursors: new Map(previous.cursors), ended: new Set(previous.ended), failures: new Map(previous.failures), projectIds: new Map([...previous.projectIds].map(([id, ids]) => [id, new Set(ids)])) } : { signature, buffers: new Map(), cursors: new Map(), ended: new Set(), failures: new Map(), session: this.session, projectIds: new Map(), projectBaseline: new Map(this.projects), projectScan: {} };
     if (method === 'project/list' && !previous) this.projectScan = state.projectScan;
     const seenThreads = codex ? new Set(previous?.seenThreads) : null;
-    const limit = params.limit || 50, data = [];
+    const limit = params.limit || 50, data = [], providers = new Set();
     while (data.length < limit) {
       const results = await Promise.allSettled(entries.map(async ([source, connection]) => {
         if (state.buffers.get(source)?.length || state.ended.has(source)) return;
@@ -316,6 +319,7 @@ class AgentPool extends EventEmitter {
           }
           const currentCatalog = this.session === state.session && this.projectScan === state.projectScan;
           const result = this.result(id, method, response, currentCatalog);
+          providers.add(id);
           if (method === 'project/list') {
             const seen = state.projectIds.get(id) || new Set();
             for (const project of result.data || []) seen.add(project.id);
@@ -336,8 +340,11 @@ class AgentPool extends EventEmitter {
         state.failures.set(source, this.failure(searchHistory ? 'codex' : source, searchHistory ? 'thread/search' : method, result.reason));
         state.ended.add(source);
       });
-      if (entries.length && state.failures.size === entries.length && !data.length) throw results.find(result => result.status === 'rejected').reason;
       const available = entries.filter(([id]) => state.buffers.get(id)?.length);
+      const failure = results.find(result => result.status === 'rejected');
+      if (!data.length && failure && (state.failures.size === entries.length || previous && !available.length)) {
+        throw Object.assign(failure.reason, { providerErrors: [...state.failures.values()] });
+      }
       if (!available.length) break;
       const sortKey = ({ updated_at: 'updatedAt', created_at: 'createdAt' })[params.sortKey] || params.sortKey || (method === 'project/list' ? 'position' : 'updatedAt');
       const direction = params.sortDirection === 'asc' || !params.sortDirection && sortKey === 'position' ? 1 : -1;
@@ -354,7 +361,7 @@ class AgentPool extends EventEmitter {
       nextCursor = 'agents:' + randomUUID(); this.pages.set(nextCursor, state);
       while (this.pages.size > 256) this.pages.delete(this.pages.keys().next().value);
     }
-    return { data, nextCursor, ...(state.failures.size ? { errors: [...state.failures.values()] } : {}) };
+    return { data, nextCursor, providers: [...providers], ...(state.failures.size ? { errors: [...state.failures.values()] } : {}) };
   }
   async respond(id, result) { const target = agentTarget(id, 'request'); return this.connectionFor(target.provider).respond(target.value, result); }
   async rejectRequest(id) { const target = agentTarget(id, 'request'); return this.connectionFor(target.provider).rejectRequest(target.value); }

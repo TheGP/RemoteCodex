@@ -91,7 +91,9 @@ test('mobile clients use the desktop profile for chat, pins, and shortcut revisi
   await assert.rejects(first.rpc('rpc', { method: 'thread/list', params: {} }), /Connect/);
   const hello = await first.rpc('initialize', { protocol: 1 });
   assert.equal(hello.machine, 'access:tester@fixture:22');
-  await second.rpc('initialize', { protocol: 1 });
+  assert.equal(hello.pid, undefined);
+  const setup = await second.rpc('initialize', { protocol: 1, setupCheck: true });
+  assert.equal(setup.pid, process.pid);
   assert.equal((await first.rpc('rpc', { method: 'thread/list', params: {} })).data[0].id, f.thread.id);
   await assert.rejects(first.rpc('rpc', { method: 'command/exec', params: {} }), /Unsupported/);
   await first.rpc('setPin', { threadId: f.thread.id, pinned: true });
@@ -166,6 +168,7 @@ test('shared mobile schedules are idempotent and delivered once by the server wi
   const phone = await f.connect();
   const hello = await phone.rpc('initialize', { protocol: 1 });
   assert.equal(hello.serverScheduling, true);
+  assert.equal(hello.scheduleRunNow, true);
   const id = randomUUID();
   const message = {
     machine: hello.machine, thread: f.thread, text: 'Review the test', images: [],
@@ -179,15 +182,21 @@ test('shared mobile schedules are idempotent and delivered once by the server wi
   assert.equal((await phone.rpc('schedules')).length, 1);
   const token = await phone.rpc('editLock', { threadId: f.thread.id });
   const now = Date.now();
-  const runAt = new Date(now + 500).toISOString();
+  const runAt = new Date(now + 3600000).toISOString();
   assert.equal((await phone.rpc('scheduleEdit', { id, token, patch: { text: 'Run this offline', runAt } })).prompt, 'Run this offline');
+  await assert.rejects(phone.rpc('scheduleRunNow', { id }), /Close the scheduled editor/);
   await phone.rpc('editLock', { threadId: f.thread.id, token });
+  f.thread.status = { type: 'active' };
+  await phone.rpc('scheduleRunNow', { id });
+  assert.ok(Date.parse((await phone.rpc('schedules'))[0].runAt) <= Date.now());
+  assert.equal(f.turns.length, 0);
   phone.socket.destroy();
 
   const desktop = new SharedScheduleDatabase(f.config.database);
   try {
     assert.equal(desktop.request('claim', { id }, 'desktop', now + 1000).result, null);
-    await new Promise(resolve => setTimeout(resolve, 540));
+    await f.companion.tick();
+    f.thread.status = { type: 'idle' };
     await f.companion.tick();
     await f.companion.tick();
     assert.equal(f.turns.length, 1);

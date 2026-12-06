@@ -47,6 +47,27 @@ test('overdue tasks send into their original chat once, including after disk rel
   assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
 });
 
+test('sending a schedule now advances only the selected task and waits for the chat to be free', async t => {
+  const f = fixture(t);
+  const first = f.add({ prompt: 'Earlier schedule', delay_seconds: 1800 });
+  const selected = f.add({ prompt: 'Selected schedule', delay_seconds: 3600 });
+  f.store.update(selected.id, { retryAt: f.now + 60000, error: 'Earlier failure' });
+  const advanced = f.store.runNow(selected.id, f.now);
+  assert.equal(Date.parse(advanced.runAt), f.now);
+  assert.equal(advanced.retryAt, null);
+  assert.equal(f.store.runNow(selected.id, f.now + 500).runAt, advanced.runAt);
+  assert.deepEqual(f.store.get(first.id), first);
+  f.scheduler.store = new ScheduleStore(f.store.file);
+  f.scheduler.blocked = () => true;
+  await f.scheduler.tick(f.now);
+  assert.deepEqual(f.calls, []);
+  f.scheduler.blocked = () => false;
+  await f.scheduler.tick(f.now);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+  assert.equal(f.calls.at(-1).params.input[0].text, selected.prompt);
+  assert.throws(() => f.scheduler.store.runNow(selected.id), /no longer pending/);
+});
+
 test('composer schedules preserve attachments, skills, settings, and machine identity without sending early', async t => {
   const f = fixture(t);
   const text = 'Check this image later';

@@ -59,7 +59,7 @@ fieldset{border:0;padding:0;margin:0;min-width:0}dialog select#connection-mode{w
 
 .activity-items{padding-left:14px}
 
-#scheduled-messages{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-bottom:4px;max-height:96px;overflow:auto}.scheduled-message{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 8px;border:1px solid var(--border);border-radius:7px;color:var(--muted);font-size:11px}.scheduled-copy{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.scheduled-message button{height:22px;min-width:22px;padding:0 5px}
+#scheduled-messages{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-bottom:4px;max-height:96px;overflow:auto}.scheduled-message{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 8px;border:1px solid var(--border);border-radius:7px;color:var(--muted);font-size:11px}.scheduled-copy{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.scheduled-message button{height:22px;min-width:22px;padding:0 5px;flex-shrink:0;white-space:nowrap}
 
 #send-time{border:0;background:transparent;color:var(--muted);font-size:10px;width:74px;height:31px;cursor:pointer;flex-shrink:0}.thread-schedule{display:inline-flex;flex-shrink:0;color:var(--muted)}.composer-bottom .controls{min-width:0;flex-wrap:wrap}
 
@@ -105,7 +105,7 @@ fieldset{border:0;padding:0;margin:0;min-width:0}dialog select#connection-mode{w
 
 .message-time{margin-left:auto;color:var(--muted);font-size:10px;font-weight:400;white-space:nowrap;opacity:0}.message:hover .message-time,.message:focus-within .message-time{opacity:1}.message-time+.edit-message,.message-time+.message-pin{margin-left:0}
 
-.thread-state.waiting{background:light-dark(#aa7a19,#d4b261)}.thread-state.draft{background:light-dark(#ad8414,#e0bf58)}#activity.waiting{color:light-dark(#8c661d,#d4b261)}
+:root{--waiting-color:light-dark(#7043a8,#c4a3f5)}.thread-state.waiting{background:var(--waiting-color)}.thread-state.draft{background:light-dark(#ad8414,#e0bf58)}#activity.waiting{color:var(--waiting-color)}
 
 .changed-files>summary{list-style:none}.changed-files>summary::-webkit-details-marker{display:none}.changed-files>summary::before{content:"▶";display:inline-block;width:14px}.changed-files:has(.changed-file-entry[open])>summary::before{content:"▼"}
 

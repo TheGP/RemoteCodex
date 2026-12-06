@@ -38,6 +38,187 @@ async function history(f) {
   return thread;
 }
 const commands = f => f.requests.filter(request => request.method === 'v4/command');
+test('ZCode lists and invokes skills using the native session catalog', async t => {
+  const f = await fixture(t);
+  assert.ok(zcodeMethods.includes('skills/list'));
+  const { data: [{ skills: [skill] }] } = await f.connection.call('skills/list', { cwds: [f.directory] });
+  const thread = await history(f);
+  const scoped = await f.connection.call('skills/list', { threadId: thread.id });
+  assert.deepEqual(scoped.data[0].skills, [skill]);
+  const [workspace, session] = f.requests.filter(request => request.method === 'skills/referenceCatalog').map(request => request.params);
+  assert.equal(workspace.sessionId, undefined);
+  assert.equal(session.sessionId, thread.id.split(':').at(-1));
+  const input = [{ type: 'text', text: '$scout verify this $unknown' }, { type: 'skill', name: 'scout', path: skill.path }];
+  const result = await f.connection.call('turn/start', { threadId: thread.id, input });
+  assert.equal(commands(f).at(-1).params.payload.text, `[$scout](<${skill.path}>) verify this $unknown`);
+  await until(() => f.notifications.some(notification => notification.method === 'turn/completed' && notification.params.turn.id === result.turn.id));
+  const resultHistory = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  assert.deepEqual(resultHistory.data[0].items.find(item => item.type === 'userMessage').content, input);
+  await assert.rejects(f.connection.call('turn/start', { threadId: thread.id, input: [input[0], { ...input[1], path: '/old/machine/SKILL.md' }] }), /Skill \$scout is unavailable/);
+  await assert.rejects(f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: '$missing review' }, { type: 'skill', name: 'missing', path: '/foreign/SKILL.md' }] }), /Skill \$missing is unavailable/);
+});
+
+test('ZCode exposes MCP status, account details, and native compaction', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const mcp = await f.connection.call('mcpServerStatus/list', { threadId: thread.id });
+  assert.deepEqual(mcp.data, [{ name: 'scout', status: 'connected', toolCount: 5 }]);
+  assert.equal(f.requests.find(request => request.method === 'mcp/list').params.mode, 'connect');
+  const account = await f.connection.call('account/read');
+  assert.equal(account.account.name, 'Test user');
+  await f.connection.call('thread/compact/start', { threadId: thread.id });
+  assert.equal(commands(f).at(-1).params.type, 'compact');
+  const compacted = await until(() => f.notifications.find(notification => notification.method === 'item/completed' && notification.params.item.type === 'contextCompaction'));
+  const started = f.notifications.find(notification => notification.method === 'item/started' && notification.params.item.id === compacted.params.item.id);
+  assert.equal(started.params.item.status, 'inProgress');
+  const page = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  assert.equal(page.data[0].items[0].status, 'completed');
+  assert.equal(page.data[0].items[0].origin, 'manual');
+});
+
+test('A selected ZCode skill keeps its path through a same-name collision and edit', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const runtime = await f.connection.runtime(f.directory);
+  const [scout] = await runtime.skills();
+  const other = { ...scout, path: `${runtime.cwd}/duplicate/SKILL.md` };
+  runtime.skills = async () => [scout, other];
+  await assert.rejects(f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: '$scout verify this' }] }), /More than one ZCode skill/);
+  const text = `[$scout](<${scout.path}>), verify this`;
+  const { turn } = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text }] });
+  assert.equal(commands(f).at(-1).params.payload.text, text);
+  await until(() => f.notifications.some(notification => notification.method === 'turn/completed' && notification.params.turn.id === turn.id));
+  const page = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  const original = page.data[0].items.find(item => item.type === 'userMessage');
+  assert.deepEqual(original.content[1], { type: 'skill', name: 'scout', path: scout.path });
+  assert.equal(original.content[0].text, '$scout, verify this');
+  assert.equal(original.editText, text);
+  const firstEdit = await f.connection.call('thread/edit', { threadId: thread.id, beforeTurnId: turn.id, itemId: original.id, input: [{ type: 'text', text: '$scout, verify edited text' }] });
+  assert.equal(commands(f).at(-1).params.payload.newText, `[$scout](<${scout.path}>), verify edited text`);
+  await until(() => f.notifications.some(notification => notification.method === 'turn/completed' && notification.params.turn.id === firstEdit.turn.id));
+  const next = await editableMessage(f, thread);
+  await f.connection.call('thread/edit', { ...next, input: [{ type: 'text', text: '$scout—verify an older draft' }] });
+  assert.equal(commands(f).at(-1).params.payload.newText, `[$scout](<${scout.path}>)—verify an older draft`);
+});
+
+test('ZCode leaves steering disabled when native delivery cannot target a specific turn', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const { turn } = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold this input' }] });
+  assert.ok(!zcodeMethods.includes('turn/steer'));
+  await assert.rejects(f.connection.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Follow-up' }] }), /ZCode does not support turn\/steer/);
+  assert.equal(commands(f).filter(request => request.params.type === 'sendText').length, 1);
+});
+
+test('ZCode review enforces Plan permissions with full access selected and guards review history', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const { turn } = await f.connection.call('review/start', { threadId: thread.id, target: { type: 'uncommittedChanges' }, sandboxPolicy: { type: 'dangerFullAccess' } });
+  const { payload } = commands(f).at(-1).params;
+  assert.equal(payload.mode, 'build');
+  assert.equal(payload.planEnabled, true);
+  assert.ok(payload.toolDisallowlist.includes('ExitPlanMode'));
+  await assert.rejects(f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'More context' }] }), /Wait for the read-only review/);
+  f.send({ action: 'interaction', kind: 'permission', id: 'review-approval' });
+  const decline = await until(() => commands(f).find(request => request.params.type === 'resolveInteraction'));
+  assert.equal(decline.params.payload.answer.optionId, 'deny');
+  assert.ok(!f.notifications.some(notification => notification.method === 'item/commandExecution/requestApproval'));
+  await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  await until(() => f.notifications.some(notification => notification.method === 'turn/completed' && notification.params.turn.id === turn.id));
+  const page = await f.connection.call('thread/turns/list', { threadId: thread.id });
+  const reviewItem = page.data[0].items.find(item => item.type === 'userMessage');
+  assert.equal(reviewItem.canEdit, false);
+  await assert.rejects(f.connection.call('thread/edit', { threadId: thread.id, beforeTurnId: turn.id, itemId: reviewItem.id, input: reviewItem.content, sandboxPolicy: { type: 'dangerFullAccess' } }), /Run \/review again/);
+  assert.ok(!commands(f).some(request => request.params.type === 'editUserQuery'));
+  await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Ordinary task' }], sandboxPolicy: { type: 'dangerFullAccess' } });
+  assert.equal(commands(f).at(-1).params.payload.mode, 'yolo');
+});
+
+test('ZCode reconciles a failed review before blocking follow-up messages', async t => {
+  for (const stillRunning of [false, true]) await t.test(stillRunning ? 'native review still running' : 'review never started', async t => {
+    const f = await fixture(t), thread = await history(f);
+    const runtime = await f.connection.runtime(f.directory), original = runtime.request.bind(runtime);
+    let failed, turnState = stillRunning ? 'running' : null;
+    runtime.request = async (method, params, timeout) => {
+      if (method === 'v4/command' && params.payload.toolDisallowlist?.includes('ExitPlanMode')) {
+        failed = { commandId: params.commandId, status: 'failed', reasonCode: 'fault.command.executionFailed', message: 'Failed to admit review', revisionAtDecision: 1 };
+        return failed;
+      }
+      if (method === 'v4/commands/query') {
+        const [key] = params.commands;
+        assert.equal(key.commandId, failed.commandId);
+        return { results: [{ key, result: failed, ...(turnState ? { turn: { turnId: 'a-review', state: turnState } } : {}) }] };
+      }
+      return original(method, params, timeout);
+    };
+    await assert.rejects(f.connection.call('review/start', { threadId: thread.id, target: { type: 'uncommittedChanges' } }), /Failed to admit review/);
+    const followUp = () => f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'An ordinary follow-up' }] });
+    if (stillRunning) {
+      await assert.rejects(followUp(), /Wait for the read-only review/);
+      turnState = 'completedInterrupted';
+    }
+    assert.ok((await followUp()).turn.id);
+  });
+});
+
+test('An unrecorded ZCode review unlocks only after a fresh idle snapshot', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const runtime = await f.connection.runtime(f.directory);
+  const topic = 'conversation/' + (await f.connection.target(thread.id)).sessionId;
+  const slot = await runtime.subscribe(topic), subscriptionId = slot.subscriptionId;
+  const originalRequest = runtime.request.bind(runtime), originalRefresh = runtime.refreshConversation.bind(runtime);
+  let failRefresh = true, busy = true, queries = 0, freshSnapshots = 0;
+  runtime.request = async (method, params, timeout) => {
+    if (method === 'v4/command' && params.payload.toolDisallowlist?.includes('ExitPlanMode')) throw new Error('Lost the review response');
+    if (failRefresh && params.topic === topic && ['v4/conversation/subscribe', 'v4/conversation/resync'].includes(method)) throw new Error('Temporary refresh failure');
+    if (method === 'v4/commands/query') {
+      queries++;
+      return { results: [{ key: params.commands[0], result: 'unknown' }] };
+    }
+    return originalRequest(method, params, timeout);
+  };
+  runtime.refreshConversation = async (topic, slot) => {
+    const refreshed = await originalRefresh(topic, slot);
+    if (refreshed) {
+      freshSnapshots++;
+      if (busy) slot.state.control.activeWorks = [{ kind: 'primaryTurn' }];
+    }
+    return refreshed;
+  };
+  await assert.rejects(f.connection.call('review/start', { threadId: thread.id, target: { type: 'uncommittedChanges' } }), /Lost the review response/);
+  const followUp = () => f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Follow up after recovery' }] });
+  await assert.rejects(followUp(), /Wait for the read-only review/);
+  assert.deepEqual([freshSnapshots, queries], [0, 1]);
+  const seq = slot.seq;
+  f.send({ action: 'tools' });
+  await until(() => slot.seq > seq, 'A failed review refresh stopped live updates');
+  failRefresh = false;
+  await assert.rejects(followUp(), /Wait for the read-only review/);
+  assert.deepEqual([freshSnapshots, queries], [1, 3]);
+  assert.equal(slot.subscriptionId, subscriptionId);
+  busy = false;
+  assert.ok((await followUp()).turn.id);
+  assert.deepEqual([freshSnapshots, queries], [2, 5]);
+});
+
+test('ZCode keeps review approvals blocked when a queued review outruns its deletion', async t => {
+  const f = await fixture(t), thread = await history(f);
+  const { turn } = await f.connection.call('review/start', { threadId: thread.id, target: { type: 'uncommittedChanges' } });
+  const target = await f.connection.target(thread.id), runtime = await f.connection.runtime(f.directory);
+  const slot = await runtime.subscribe('conversation/' + target.sessionId);
+  const review = runtime.reviews.get(target.sessionId);
+  slot.state.queue.items = [{ queueItemId: 'review-queue', sourceCommandId: review.commandId }];
+  const request = runtime.request.bind(runtime);
+  runtime.request = async (method, params, timeout) => {
+    if (method === 'v4/command' && params.type === 'deleteQueueItem') return { status: 'noop', reasonCode: 'queue.itemMissing' };
+    return request(method, params, timeout);
+  };
+  await f.connection.call('queue/delete', { threadId: thread.id, queueItemId: 'review-queue' });
+  assert.equal(runtime.reviews.get(target.sessionId), review);
+  f.send({ action: 'interaction', kind: 'permission', id: 'review-after-delete' });
+  const decline = await until(() => commands(f).find(request => request.params.type === 'resolveInteraction'));
+  assert.equal(decline.params.payload.answer.optionId, 'deny');
+  assert.ok(!f.notifications.some(notification => notification.method === 'item/commandExecution/requestApproval'));
+  await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  await until(() => !runtime.reviews.has(target.sessionId));
+});
+
 async function editableMessage(f, thread) {
   const history = await f.connection.call('thread/turns/list', { threadId: thread.id });
   const turn = history.data.find(turn => turn.items.some(item => item.type === 'userMessage' && item.canEdit));
@@ -176,7 +357,7 @@ test('ZCode edit rejects active, queued and unsupported inputs before changing h
   const f = await fixture(t), thread = await history(f), original = await editableMessage(f, thread);
   await assert.rejects(f.connection.call('thread/edit', { ...original, itemId: original.itemId + 'invalid', input: [{ type: 'text', text: 'Bad target' }] }), /Reopen the message editor/);
   await assert.rejects(f.connection.call('thread/edit', { ...original, beforeTurnId: 'another-turn', input: [{ type: 'text', text: 'Bad turn' }] }), /latest user message/);
-  await assert.rejects(f.connection.call('thread/edit', { ...original, input: [{ type: 'skill', name: 'unsupported' }] }), /cannot execute Codex skill/);
+  await assert.rejects(f.connection.call('thread/edit', { ...original, input: [{ type: 'skill', name: 'unsupported' }] }), /Skill \$unsupported is unavailable/);
   assert.equal(commands(f).length, 0);
   const running = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold this input' }] });
   await assert.rejects(f.connection.call('thread/edit', { ...original, input: [{ type: 'text', text: 'While running' }] }), /Wait for the running task/);
@@ -268,6 +449,7 @@ test('ZCode questions preserve answers and permission acceptance grants only the
   assert.ok(answer.params.payload.answer.content || answer.params.payload.answer.freeText || answer.params.payload.answer.optionId);
   f.send({ action: 'interaction', kind: 'permission', id: 'permission-1' });
   const approval = await until(() => f.notifications.find(notification => notification.method === 'item/commandExecution/requestApproval'));
+  assert.equal(approval.params.command, 'echo fixture');
   await f.connection.respond(approval.id, { decision: 'accept' });
   const grant = await until(() => commands(f).find(request => request.params.type === 'resolveInteraction' && request.params.payload.interactionId === 'permission-1'));
   assert.equal(grant.params.payload.answer.optionId, 'allow-once');

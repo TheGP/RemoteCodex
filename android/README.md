@@ -15,6 +15,10 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. The **Android APK
 
 ## Companion on the shared server
 
+Connect the desktop app to the SSH account with **Shared Codex server** enabled. On Linux with systemd, Node.js 24, and a signed-in Codex CLI, Remote Codex installs and starts the Android companion automatically. It uses the desktop's sync database when it is on the same SSH profile. If the sync folder changes or setup fails, check the Android companion message in desktop Settings. The Android app can then connect to the same account.
+
+### Manual setup
+
 Use a disposable workspace and database for the first setup. Install Node.js 24 and the shared Codex daemon under the same Unix account used by the desktop client. Place the repo checkout at `~/.local/share/remote-codex-android/app`, run `npm ci --omit=dev` there, and install the supplied systemd unit to `~/.config/systemd/user/`. Adjust the Node and Codex binary paths in the unit to the installed paths.
 
 Create `~/.config/remote-codex-android/config.json` with private permissions:

@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('agent', {
   editScheduledTask: (id, patch, token) => ipcRenderer.invoke('edit-scheduled-task', id, patch, token),
   scheduleMessage: (message, hours) => ipcRenderer.invoke('schedule-message', message, hours),
   cancelScheduledTask: id => ipcRenderer.invoke('cancel-scheduled-task', id),
+  sendScheduledTaskNow: id => ipcRenderer.invoke('send-scheduled-task-now', id),
   dismissScheduledTask: id => ipcRenderer.invoke('dismiss-scheduled-task', id),
   editLock: (threadId, token) => ipcRenderer.invoke('edit-lock', threadId, token),
   title: (threadId, prompt) => ipcRenderer.invoke('title', threadId, prompt),

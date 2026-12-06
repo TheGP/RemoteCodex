@@ -19,6 +19,7 @@ const { ConversationState, completionValue } = require('./conversation-state.cjs
 const { DiagnosticLog, TurnDiagnostics } = require('./diagnostics.cjs');
 const { DraftStore, registerDraftIpc } = require('./drafts.cjs');
 const { AgentWakeLock } = require('./wake-lock.cjs');
+const { ensureAndroidCompanion } = require('./android-companion.cjs');
 
 const connection = new AgentPool();
 const page = pathToFileURL(path.join(__dirname, 'index.html')).href;
@@ -112,7 +113,11 @@ app.whenReady().then(async () => {
   });
   const schedulesChanged = () => { if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'scheduler/updated', params: {} }); };
   const scheduleMachine = () => connectionKey(settings);
-  const publicSettings = () => ({ ...settings, machine: scheduleMachine(), agents: connection.listProviders(settings), settingsError });
+  let companionSetup;
+  const publicSettings = () => ({
+    ...settings, machine: scheduleMachine(), agents: connection.listProviders(settings), settingsError,
+    androidCompanionIssue: settings.mode === 'ssh' && settings.sharedServer && companionSetup?.server === serverKey(settings) ? companionSetup.issue : ''
+  });
   const saveSettings = next => {
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
     fs.writeFileSync(settingsFile + '.tmp', JSON.stringify(next, null, 2), { mode: 0o600 });
@@ -129,6 +134,31 @@ app.whenReady().then(async () => {
     available: () => Boolean(window), machine: scheduleMachine, blocked: scheduler.blocked,
     dispatching: scheduler.dispatching, changed: schedulesChanged, log: (event, details) => diagnostic.write(event, details)
   });
+  function setupAndroidCompanion(options) {
+    if (smoke || options.mode !== 'ssh' || !options.sharedServer) return;
+    const codex = connection.describe('codex', options);
+    if (!codex.enabled || !codex.connected) return;
+    const server = serverKey(options), sharing = shared.settings();
+    const key = JSON.stringify([server, options.key, options.cwd, sharing.enabled, serverKey(sharing)]);
+    if (companionSetup?.pending && companionSetup.key === key) return;
+    const setup = companionSetup = { server, key, pending: true, issue: companionSetup?.key === key ? companionSetup.issue : '' };
+    ensureAndroidCompanion(options, sharing).then(result => {
+      diagnostic.write('android.companion.setup', result);
+      if (result.status === 'unsupported') setup.issue = 'Automatic setup requires Linux with systemd.';
+      else setup.issue = [
+        result.bootEnabled === false && `No persistent startup link to the default systemd target was found. To add one, run systemctl --user add-wants -- default.target '${result.service}' on the server.`,
+        result.linger === false && 'Enable systemd lingering for the server’s SSH account so the companion starts at boot and keeps running after logout.'
+      ].filter(Boolean).join(' ');
+    }).catch(error => {
+      diagnostic.write('android.companion.setup.failed', { error: error.message });
+      setup.issue = error.message;
+    }).finally(() => {
+      setup.pending = false;
+      if (companionSetup === setup && window && !window.isDestroyed()) {
+        window.webContents.send('notification', { method: 'android/companion/status' });
+      }
+    });
+  }
   const conversationsChanged = () => {
     if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'conversations/synced', params: {} });
   };
@@ -169,7 +199,12 @@ app.whenReady().then(async () => {
     console.error('Scheduled task error:', error.message);
     if (window && !window.isDestroyed()) window.webContents.send('notification', { method: 'error', params: { message: `Scheduled task error: ${error.message}` } });
   });
-  const recoverAgents = () => { if (connection.ready) connection.recover().catch(error => diagnostic.write('provider.recovery.failed', { error: error.message })); };
+  const recoverAgents = () => {
+    if (!connection.ready) return;
+    connection.recover().then(({ reconnected }) => {
+      if (reconnected.includes('codex')) setupAndroidCompanion(settings);
+    }).catch(error => diagnostic.write('provider.recovery.failed', { error: error.message }));
+  };
   const scheduleTimer = setInterval(() => { tickSchedules(); recoverAgents(); }, 15000); scheduleTimer.unref();
   powerMonitor.on('resume', () => { shared.receiptChecks.clear(); tickSchedules(); });
   app.on('before-quit', () => { clearInterval(scheduleTimer); conversations.history.close(); conversations.sync.close(); shared.close(); });
@@ -237,7 +272,10 @@ app.whenReady().then(async () => {
     checkSender(event);
     if (scheduler.running || editLocks.size) throw new Error('Close message editors and wait for scheduled delivery before changing sharing.');
     if (conversations.sync.running || conversations.history.running || conversations.history.importing.size || serverKey(sharingOptions(value)) !== shared.key && conversations.sync.pending()) throw new Error('Finish syncing conversation changes before changing the sync destination.');
-    const result = await shared.configure(value); setImmediate(tickSchedules); return result;
+    const result = await shared.configure(value);
+    setupAndroidCompanion(settings);
+    setImmediate(tickSchedules);
+    return result;
   });
   ipcMain.handle('sync-schedules', async event => { checkSender(event); await Promise.all([shared.tick(), conversations.tick({ uploadHistoryNow: true })]); return shared.settings(); });
   ipcMain.handle('scheduled-tasks', event => { checkSender(event); return shared.summaries(); });
@@ -252,6 +290,19 @@ app.whenReady().then(async () => {
     checkSender(event);
     if (shared.owns(id)) return shared.mutation('cancel', { id });
     const task = schedules.cancel(id); schedulesChanged(); return task;
+  });
+  ipcMain.handle('send-scheduled-task-now', async (event, id) => {
+    checkSender(event);
+    if (typeof id !== 'string' || !id || id.length > 200) throw new Error('Invalid schedule identity.');
+    if (!connection.ready) throw new Error('Connect to the message’s machine before sending it.');
+    const machine = scheduleMachine(), task = schedules.tasks.find(task => task.id === id);
+    if (shared.owns(id)) await shared.runNow(id, machine);
+    else {
+      if (!task || (task.machine || 'access:local') !== machine) throw new Error('Open this scheduled message on its original machine.');
+      if (editLocks.has(task.threadId)) throw new Error('Close the scheduled editor before sending this message.');
+      schedules.runNow(id); schedulesChanged();
+    }
+    setImmediate(tickSchedules);
   });
   ipcMain.handle('dismiss-scheduled-task', async (event, id) => {
     checkSender(event);
@@ -434,6 +485,7 @@ app.whenReady().then(async () => {
       if (changes.providers.some(provider => agents.has(provider) && agents.get(provider).wakeLock.id !== null)) throw new Error('Finish or stop this agent’s running tasks before changing its settings.');
       if (JSON.stringify(next) !== JSON.stringify(settings)) saveSettings(next);
       const result = changes.providers.length ? await connection.reconfigure(next) : await connection.recover();
+      setupAndroidCompanion(next);
       conversations.history.restore();
       setImmediate(tickSchedules);
       return { ...result, connected: connection.ready, options: publicSettings() };
@@ -443,6 +495,7 @@ app.whenReady().then(async () => {
     try {
       const result = await connection.connect(next);
       saveSettings(next);
+      setupAndroidCompanion(next);
       conversations.history.restore();
       setImmediate(tickSchedules);
       return { ...result, options: publicSettings() };
@@ -554,6 +607,9 @@ app.whenReady().then(async () => {
     const reservation = params?.threadId && ['turn/start', 'review/start', 'thread/compact/start'].includes(method) ? await conversations.history.begin(params.threadId, method, { repairReasoning: method === 'turn/start' && context?.repairReasoning === true, ...(method === 'review/start' ? { delivery: params.delivery } : {}) }) : null;
     try { result = await connection.call(method, params, undefined, searchContext); }
     catch (error) {
+      if (error.providerErrors?.length && ['model/list', 'collaborationMode/list', 'thread/list', 'project/list'].includes(method)) {
+        return { data: [], nextCursor: null, errors: error.providerErrors, failed: true };
+      }
       if (reservation) {
         conversations.history.uncertain(params.threadId, reservation);
         if (connection.ready && !/timeout|timed out|connection|closed|disconnect/i.test(error.message)) await conversations.history.end(params.threadId, reservation).catch(failure => conversations.sync.failed(failure));
@@ -634,7 +690,7 @@ app.whenReady().then(async () => {
     }
     if (message.id !== undefined && !['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput', 'item/permissions/requestApproval', 'mcpServer/elicitation/request'].includes(message.method)) {
       connection.rejectRequest(message.id).catch(error => diagnostic.write('request.decline.failed', { error: error.message }));
-      message = { method: 'error', params: { message: `Unsupported agent request declined: ${message.method}` } };
+      message = { method: 'error', machine: message.machine, provider: message.provider, params: { threadId: params.threadId, message: `Unsupported agent request declined: ${message.method}` } };
     }
     if (window && !window.isDestroyed()) window.webContents.send('notification', message);
   });

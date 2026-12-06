@@ -92,6 +92,13 @@ class ScheduleStore {
     return this.update(id, { status: 'cancelled', message: null });
   }
 
+  runNow(id, now = Date.now()) {
+    const task = this.tasks.find(task => task.id === id);
+    if (task?.status !== 'pending') throw new Error('This scheduled message is no longer pending.');
+    const runAt = Date.parse(task.runAt) <= now ? task.runAt : new Date(now).toISOString();
+    return this.update(id, { runAt, error: null, retryAt: null });
+  }
+
 }
 
 class Scheduler {

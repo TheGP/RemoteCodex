@@ -273,6 +273,7 @@
     scheduledTask: (id, token) => request('scheduleGet', { id, token }),
     editScheduledTask: (id, patch, token) => request('scheduleEdit', { id, patch, token }),
     cancelScheduledTask: id => request('scheduleCancel', { id }),
+    sendScheduledTaskNow: id => request('scheduleRunNow', { id }),
     dismissScheduledTask: id => {
       if (!window.confirm('Have you checked the history for this delivery?')) return;
       return request('scheduleDismiss', { id });

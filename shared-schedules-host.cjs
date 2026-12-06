@@ -171,6 +171,13 @@ class SharedScheduleDatabase {
       if (this.db.prepare("SELECT 1 FROM leases WHERE resource=? AND kind='edit'").get(resource)) throw new Error('Close the scheduled editor before cancelling this task.');
       return this.put({ ...task, status: 'cancelled', message: null }, now);
     }
+    if (method === 'run-now') {
+      if (task.machine !== args.machine) throw new Error('Open this scheduled message on its original machine.');
+      if (this.db.prepare("SELECT 1 FROM leases WHERE resource=? AND kind='edit'").get(resource)) throw new Error('Close the scheduled editor before sending this message.');
+      const memory = new ScheduleStore(null); memory.tasks = [task];
+      this.put(memory.runNow(task.id, now), now);
+      return {};
+    }
     if (method === 'claim') {
       const runner = this.getRunner(task.machine);
       if (runner && runner !== owner) return null;

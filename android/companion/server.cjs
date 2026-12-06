@@ -178,7 +178,8 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
         await connection.connect(config.options);
         const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: true, methods: rendererMethods.filter(method => rpcMethods.includes(method)) };
         const { host, port, cwd } = config.options;
-        return { protocol: 1, mode: 'ssh', sharedServer: true, host, port, cwd, machine: config.machine, agents: [agent], serverScheduling: registered };
+        return { protocol: 1, mode: 'ssh', sharedServer: true, host, port, cwd, machine: config.machine, agents: [agent],
+          serverScheduling: registered, scheduleRunNow: true, ...(p.setupCheck === true && { pid: process.pid }) };
       }
       if (!initialized || !connection.ready) throw new Error('Connect to the shared Codex server first.');
       if (method === 'rpc') {
@@ -236,6 +237,12 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
       if (method === 'scheduleCancel' || method === 'scheduleDismiss') {
         task(p.id);
         return callStore(method === 'scheduleCancel' ? 'cancel' : 'dismiss', { id: p.id });
+      }
+      if (method === 'scheduleRunNow') {
+        callStore('run-now', { id: p.id, machine: config.machine });
+        runner?.retry.delete(p.id);
+        void tick();
+        return null;
       }
       throw new Error('Unsupported mobile operation.');
     };

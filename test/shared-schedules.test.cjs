@@ -273,6 +273,30 @@ test('two coordinators send a shared local-chat task once and wait for its nativ
   assert.ok(a.shared.dispatching.size === 0 && b.shared.dispatching.size === 0);
 });
 
+test('send now reconciles a pending outbox entry and advances only its schedule on the shared server', async t => {
+  const f = fixture(t), a = f.client('computer-a'), b = f.client('computer-b');
+  const first = f.seed('untouched');
+  await Promise.all([a.shared.configure(options), b.shared.configure(options)]);
+  a.bridge.after = method => { if (method === 'import') throw new Error('Lost import acknowledgement'); };
+  const selected = await a.shared.create(message(undefined, 'Send this first'), 2);
+  assert.equal(a.store.get(selected.id).sharedImported, undefined);
+  assert.equal(f.database.get(selected.id).runAt, selected.runAt);
+  a.bridge.after = null;
+  assert.throws(() => f.request('run-now', { id: selected.id, machine: 'access:other-host:22' }), /original machine/);
+  const edit = f.request('edit-lock', { machine, threadId: selected.threadId });
+  await assert.rejects(a.shared.runNow(selected.id, machine), /Close the scheduled editor/);
+  f.request('unlock', { token: edit.token });
+  await a.shared.runNow(selected.id, machine);
+  assert.equal(a.store.get(selected.id).sharedImported, true);
+  assert.equal(Date.parse(f.database.get(selected.id).runAt), f.clock.value);
+  assert.deepEqual(f.database.get(first.id), first);
+  await Promise.all([a.shared.tick(), b.shared.tick()]);
+  const submitted = [...sends(a), ...sends(b)];
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].params.input[0].text, selected.prompt);
+  await assert.rejects(a.shared.runNow(selected.id, machine), /no longer pending/);
+});
+
 test('missing chats, mismatched local folders and a changed resume identity never start a scheduled turn', async t => {
   const f = fixture(t);
   for (const id of ['missing', 'wrong-folder', 'wrong-resume', 'wrong-resume-id']) f.seed(id, id);

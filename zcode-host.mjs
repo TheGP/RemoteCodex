@@ -134,6 +134,19 @@ async function main() {
     const selection = registry && providerSdk.resolveInitialModelSelection({ configuredDefault: runtime.configuredDefaultModelSelection, registry });
     return { models, defaultModelSelection: selection?.selection || null };
   }
+  async function accountDetails(modelSelection) {
+    const selection = modelSelection || catalog().defaultModelSelection;
+    const provider = selection && runtime.runtime.registryService.getProvider(selection.providerId);
+    if (!provider) return { account: null };
+    const access = provider.config.access;
+    if (access.type !== 'zhipu-account') return { account: { type: access.type, provider: provider.providerName } };
+    const keys = auth.SHARED_ZCODE_CREDENTIAL_KEYS;
+    const key = { zai: keys.zaiUserInfo, zai_cn: keys.zaiCnUserInfo, bigmodel: keys.bigmodelUserInfo }[access.accountType];
+    const store = auth.createSharedZCodeCredentialStore({ env, cipher: credentialCipher });
+    const userInfo = key && await store.load(key);
+    const user = userInfo ? JSON.parse(userInfo) : null;
+    return { account: user ? { type: access.type, provider: provider.providerName, name: user.name, email: user.email } : null };
+  }
   async function accountUsage(modelSelection) {
     const selection = modelSelection || catalog().defaultModelSelection;
     const provider = selection && runtime.runtime.registryService.getProvider(selection.providerId);
@@ -242,8 +255,9 @@ async function main() {
       if (message.id !== undefined) writeParent({ id: message.id, result: catalog() });
       return;
     }
-    if (message.method === 'remote-codex/usage' && message.id !== undefined) {
-      accountUsage(message.params?.modelSelection).then(
+    if (['remote-codex/usage', 'remote-codex/account'].includes(message.method) && message.id !== undefined) {
+      const read = message.method === 'remote-codex/account' ? accountDetails : accountUsage;
+      read(message.params?.modelSelection).then(
         result => { if (!disposed) writeParent({ id: message.id, result }); },
         error => { if (!disposed) writeParent({ id: message.id, error: { code: -32000, message: error.message } }); }
       );

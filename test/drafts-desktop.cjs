@@ -256,6 +256,11 @@ app.whenReady().then(async () => {
       await togglePin(state.threads.find(row => row.id === 'remote-other'));
       $('search').value = 'Older remote'; await loadThreads();
       await archiveConversation(state.threads.find(row => row.id === 'remote-removed'));
+      const snapshot = JSON.parse(localStorage.getItem(sidebarSnapshotKey()));
+      const savedPin = snapshot.pinned.find(row => row.id === 'remote-pinned');
+      snapshot.threads = snapshot.threads.filter(row => row.id !== savedPin.id);
+      snapshot.threads.push({ ...savedPin, name: 'Old pinned title', projectId: null });
+      localStorage.setItem(sidebarSnapshotKey(), JSON.stringify(snapshot));
     })()`);
     assert.equal(remoteThreads.some(row => row.id === removed.id), false, 'The archive fixture did not reach the backend');
     await close();
@@ -270,6 +275,7 @@ app.whenReady().then(async () => {
       !!document.querySelector('.pinned-thread [data-thread-id="remote-other"]') &&
       !document.querySelector('[data-thread-id="remote-removed"]')`;
     assert.equal(await evaluate(cached), true, 'The startup snapshot lost a confirmed rename, archive, or pin');
+    assert.equal(await evaluate(`document.querySelector('[data-thread-id="remote-pinned"] strong')?.textContent`), pinned.name, 'Offline startup used the old title from a duplicate cached row');
     assert.equal(await evaluate("!!document.querySelector('.thread-state.working')"), false, 'Cached runtime status appeared to be live');
     assert.equal(calls.length, beforeStartup, 'Showing cached rows needed a network RPC');
     connect(); await waitFor('state.connected && state.connecting');

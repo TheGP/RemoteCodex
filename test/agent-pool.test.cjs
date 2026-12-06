@@ -334,8 +334,11 @@ test('shared catalogs and histories preserve healthy results and identify a fail
     healthy.call = original;
   }
   adapters.get('codex').call = async () => { throw new Error('Codex unavailable'); };
-  await assert.rejects(pool.call('thread/list'), /Codex unavailable/);
-  await assert.rejects(pool.call('model/list'), /Codex unavailable/);
+  for (const method of ['thread/list', 'model/list']) await assert.rejects(pool.call(method), error => {
+    assert.match(error.message, /Codex unavailable/);
+    assert.deepEqual(error.providerErrors, [{ provider: 'codex', message: 'Codex unavailable' }, { provider: 'sample', message: 'Sample unavailable' }]);
+    return true;
+  });
 });
 
 test('a failed provider during pagination does not discard the other provider’s remaining history', async t => {
@@ -353,6 +356,29 @@ test('a failed provider during pagination does not discard the other provider’
   assert.equal(first.data[0].id, 'newer'); assert.equal(second.data[0].provider, 'sample'); assert.equal(third.data[0].id, 'older');
   assert.deepEqual(third.errors, [{ provider: 'sample', message: 'Sample page unavailable' }]);
   assert.equal(third.nextCursor, null);
+});
+
+test('a failed last provider page can be retried on the same merged cursor', async t => {
+  const { pool, adapters } = fixture(t);
+  await pool.connect({ mode: 'local' });
+  adapters.get('codex').call = async () => ({ data: [], nextCursor: null });
+  let failing = true;
+  adapters.get('sample').call = async (_method, params) => {
+    if (!params.cursor) return { data: [{ id: 'recent' }], nextCursor: 'older' };
+    if (failing) throw new Error('Older page unavailable');
+    return { data: [{ id: 'older' }], nextCursor: null };
+  };
+  const first = await pool.call('thread/list', { limit: 1 });
+  const params = { limit: 1, cursor: first.nextCursor };
+  await assert.rejects(pool.call('thread/list', params), error => {
+    assert.deepEqual(error.providerErrors, [{ provider: 'sample', message: 'Older page unavailable' }]);
+    return true;
+  });
+  failing = false;
+  const retry = await pool.call('thread/list', params);
+  assert.equal(retry.data[0].id, agentId('sample', 'thread', 'older'));
+  assert.equal(retry.nextCursor, null);
+  assert.deepEqual(retry.providers, ['sample']);
 });
 
 test('recovery retries only the failed agent, coalesces requests, and preserves active chats and questions', async t => {

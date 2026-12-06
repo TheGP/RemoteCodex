@@ -33,6 +33,13 @@ function writePrivate(file, value) {
   }
 }
 
+function spawnSsh(options, command, spawnProcess = spawn) {
+  const args = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2', '-p', String(options.port)];
+  if (options.key) args.push('-i', options.key.replace(/^~(?=[/\\])/, os.homedir()));
+  args.push(options.host, command);
+  return spawnProcess(process.platform === 'win32' ? 'ssh.exe' : '/usr/bin/ssh', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
 class ScheduleBridge {
   constructor(owner, spawnProcess = spawn, { transferOnly = false } = {}) {
     this.owner = owner; this.spawnProcess = spawnProcess; this.pending = new Map(); this.sequence = 0; this.generation = 0;
@@ -40,10 +47,7 @@ class ScheduleBridge {
   }
   get busy() { return Boolean(this.connecting || this.pending.size || this.transferCount); }
   spawn(options, command) {
-    const args = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2', '-p', String(options.port)];
-    if (options.key) args.push('-i', options.key.replace(/^~(?=[/\\])/, os.homedir()));
-    args.push(options.host, command);
-    return this.spawnProcess(process.platform === 'win32' ? 'ssh.exe' : '/usr/bin/ssh', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    return spawnSsh(options, command, this.spawnProcess);
   }
   async connect(options) {
     if (this.connecting) return this.connecting;
@@ -223,10 +227,10 @@ class SharedSchedules {
     if (changed || recovered) this.changed();
     return this.tasks();
   }
-  async migrate() {
+  async migrate(id) {
     let changed = false;
     try {
-      for (const task of this.store.list().filter(task => task.status === 'pending' && !task.sharedImported && (!task.sharedTo || task.sharedTo === this.key))) {
+      for (const task of this.store.list().filter(task => (!id || task.id === id) && task.status === 'pending' && !task.sharedImported && (!task.sharedTo || task.sharedTo === this.key))) {
         if (!task.sharedTo) this.store.update(task.id, { sharedTo: this.key });
         const saved = await this.bridge.call('import', { task });
         const { message, ...summary } = saved;
@@ -251,6 +255,16 @@ class SharedSchedules {
     await this.online();
     const task = await this.bridge.call(method, params);
     await this.refresh(); return task;
+  }
+  async runNow(id, machine) {
+    const key = this.key, local = this.store.tasks.find(task => task.id === id);
+    if (local?.sharedTo && local.sharedTo !== key) throw new Error('Connect to this message’s schedule server first.');
+    await this.online();
+    if (local?.sharedTo && !local.sharedImported) await this.migrate(id);
+    if (this.key !== key || this.machine() !== machine) throw new Error('Schedule connection changed. Try again.');
+    await this.bridge.call('run-now', { id, machine });
+    this.retry.delete(id);
+    await this.refresh().catch(error => this.failed(error));
   }
   async lock(threadId) {
     if (this.editing.has(threadId) || [...this.locks.values()].some(lease => lease.kind === 'edit' && lease.threadId === threadId && lease.expiresAt > this.bridge.now())) throw new Error('This conversation is already being edited on this computer.');
@@ -400,4 +414,4 @@ class SharedSchedules {
   }
   close() { this.closed = true; clearInterval(this.timer); this.bridge.close(); }
 }
-module.exports = { SharedSchedules, ScheduleBridge, sharingOptions, serverKey, writePrivate, defaultFolder };
+module.exports = { SharedSchedules, ScheduleBridge, sharingOptions, serverKey, writePrivate, defaultFolder, spawnSsh };

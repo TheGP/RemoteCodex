@@ -29,12 +29,12 @@ old.rows.window = [
 ];
 old.rows.totalCount = 3; old.rows.firstRowId = 1; sessions.set(old.sessionId, old);
 
-function emitFrame(topic, payload, fromSeq, toSeq, fragments = false) {
+function emitFrame(topic, payload, fromSeq, toSeq, fragments = false, deliveryKind = payload.kind === 'snapshot' ? 'initial' : 'online') {
   const subscription = subscriptions.get(topic);
   if (!subscription) return;
   const frame = { topic, subscriptionId: subscription.id, fromSeq, toSeq, sentAt: at + ordinal, payload };
   ordinal++;
-  const outer = { wireVersion: 3, deliveryKind: payload.kind === 'snapshot' ? 'initial' : 'online', logicalFrameId: randomUUID(), logicalFrameOrdinal: ++subscription.ordinal, topic, subscriptionId: subscription.id };
+  const outer = { wireVersion: 3, deliveryKind, logicalFrameId: randomUUID(), logicalFrameOrdinal: ++subscription.ordinal, topic, subscriptionId: subscription.id };
   if (!fragments) return write({ method: 'v4/conversation/frame', params: { ...outer, kind: 'complete', frame } });
   const bytes = Buffer.from(JSON.stringify(frame));
   let crc = -1;
@@ -50,9 +50,9 @@ function stateForTopic(topic, workspace) {
   if (topic.startsWith('sessions-index/')) return { protocolVersion: 1, workspaceId: workspace, logEpoch: 'sessions-epoch', sessions: [...sessions.values()].map(value => ({ sessionId: value.sessionId, workspaceId: workspace, title: value.meta.title, titleSource: value.meta.titleSource, phase: value.control.phase, sessionEnded: value.control.sessionEnded, hasBackgroundWork: false, lastActivityAt: at + 100, createdAt: at })) };
   return { protocolVersion: 1, workspaceId: workspace, logEpoch: 'config-epoch', config: { configOptions: [{ id: 'model', name: 'Model', type: 'select', currentValue: 'fixture/model-a', options: [{ value: 'fixture/model-a', name: 'Fixture Model', modelProviderId: 'fixture', modelProviderName: 'Fixture', modelThoughtLevels: ['low', 'high'], modelDefaultThoughtLevel: 'high' }] }], slashCommands: [] } };
 }
-function emitSnapshot(topic, workspace, fragments) {
+function emitSnapshot(topic, workspace, fragments, deliveryKind) {
   const value = stateForTopic(topic, workspace);
-  if (value) emitFrame(topic, { kind: 'snapshot', snapshot: value }, 0, value.seq || 0, fragments);
+  if (value) emitFrame(topic, { kind: 'snapshot', snapshot: value }, 0, value.seq || 0, fragments, deliveryKind);
 }
 function delta(sessionId, operations, fragments = false) {
   const value = sessions.get(sessionId), from = value.seq;
@@ -110,7 +110,7 @@ function command(request) {
         { op: 'row.appended', row: row(first + 1, turnId, 'userInput', { text, origin: 'realUser', sourceCommandId: envelope.commandId, actions: { canEdit: true, editDisposition: 'rewind' }, ...(attachments ? { attachments } : {}) }) },
         { op: 'state.updated', patch: { control, inputRouting: { mode: 'enqueue' } } }
       ]);
-      if (text === 'hold this input') return;
+      if (text === 'hold this input' || payload.toolDisallowlist?.includes('ExitPlanMode')) return;
       if (text === 'fail after admission') {
         delta(envelope.sessionId, [
           { op: 'row.upserted', row: { ...value.rows.window.find(entry => entry.rowId === first), state: 'failed', endedAt: at + 10 } },
@@ -133,6 +133,14 @@ function command(request) {
     if (turn) delta(envelope.sessionId, [{ op: 'row.upserted', row: { ...turn, state: 'completedInterrupted', endedAt: at + 10 } }, { op: 'state.updated', patch: { control: { ...value.control, phase: 'completedInterrupted', sessionEnded: true, canStop: false, stopState: 'idle', activeWorks: [] }, queue: { items: [], autoDrain: false, pauseReason: 'stopped' } } }]);
     return;
   }
+  if (envelope.type === 'compact') {
+    ack(request, envelope);
+    const first = Math.max(0, ...value.rows.window.map(entry => entry.rowId)) + 1;
+    const marker = row(first, 'manual-compact', 'timelineMarker', { marker: { type: 'compact', origin: 'manual', status: 'running' } });
+    delta(envelope.sessionId, [{ op: 'row.appended', row: marker }]);
+    delta(envelope.sessionId, [{ op: 'row.upserted', row: { ...marker, marker: { ...marker.marker, status: 'success' } } }]);
+    return;
+  }
   if (envelope.type === 'resolveInteraction') {
     ack(request, envelope, { type: 'resolveInteraction', resolvedBy: { clientId: envelope.clientId, optionId: payload.answer?.optionId } });
     delta(envelope.sessionId, [{ op: 'state.updated', patch: { pendingInteractions: value.pendingInteractions.filter(entry => entry.interactionId !== payload.interactionId) } }]);
@@ -147,6 +155,9 @@ function command(request) {
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line); process.send?.({ request });
   if (request.method === 'runtime/capabilities') return respond(request, { protocolVersion: 4, independentPlanState: true, historyFirst: true });
+  if (request.method === 'skills/referenceCatalog') return respond(request, { skills: [{ name: 'scout', description: 'Verify an activity', path: request.params.workspace.workspacePath + '/scout skill/SKILL.md', enabled: true }] });
+  if (request.method === 'mcp/list') return respond(request, { statuses: { scout: request.params.mode === 'connect' ? { status: 'connected', toolCount: 5 } : { status: 'disconnected', toolCount: 0 } } });
+  if (request.method === 'remote-codex/account') return respond(request, { account: { provider: 'Fixture', name: 'Test user' } });
   if (request.method === 'remote-codex/usage') return respond(request, {
     rateLimits: { limitId: 'zcode', primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1800000000 } },
     plan: { name: 'GLM Coding Plan', expiresAt: 1800010000 }
@@ -155,11 +166,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (request.method === 'session/list') return respond(request, { sessions: [...sessions.values()].map(value => ({ sessionId: value.sessionId, title: value.meta.title, titleSource: value.meta.titleSource, createdAt: at, updatedAt: at + 100, status: value.control.phase === 'running' ? 'running' : 'idle', mode: value.config.mode, model: value.config.modelSelection, sessionKind: 'interactive', workspace: { workspacePath: process.cwd(), workspaceKey: process.cwd() } })) });
   if (request.method === 'v4/conversation/subscribe' || request.method === 'v4/conversation/resync') {
     const { topic, workspace } = request.params;
-    const id = request.method.endsWith('/resync') ? subscriptions.get(topic)?.id : randomUUID();
-    subscriptions.set(topic, { id, ordinal: request.method.endsWith('/resync') ? subscriptions.get(topic)?.ordinal || 0 : 0, workspace: workspace?.workspaceKey || workspace?.workspacePath || process.cwd() });
-    const state = stateForTopic(topic, subscriptions.get(topic).workspace);
-    respond(request, { ack: { subscriptionId: id, mode: 'snapshot', logEpoch: state?.logEpoch || 'missing' } });
-    setTimeout(() => emitSnapshot(topic, subscriptions.get(topic).workspace), 5); return;
+    const resync = request.method.endsWith('/resync');
+    if (!resync) subscriptions.set(topic, { id: randomUUID(), ordinal: 0, workspace: workspace?.workspaceKey || workspace?.workspacePath || process.cwd() });
+    const subscription = subscriptions.get(topic);
+    if (resync && (!subscription || request.params.subscriptionId !== subscription.id || !request.params.forceSnapshot)) {
+      return write({ id: request.id, error: { code: -32602, message: 'Invalid fixture resync request' } });
+    }
+    const state = stateForTopic(topic, subscription.workspace);
+    respond(request, { ack: { subscriptionId: subscription.id, mode: 'snapshot', logEpoch: state?.logEpoch || 'missing' } });
+    setTimeout(() => emitSnapshot(topic, subscription.workspace, false, resync ? 'recovery' : 'initial'), 5); return;
   }
   if (request.method === 'v4/conversation/rowsRange') {
     const value = sessions.get(request.params.sessionId), before = request.params.beforeRowId ?? Infinity;
