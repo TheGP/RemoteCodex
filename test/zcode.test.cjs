@@ -62,11 +62,13 @@ test('ZCode exposes MCP status, account details, and native compaction', async t
   const f = await fixture(t), thread = await history(f);
   const mcp = await f.connection.call('mcpServerStatus/list', { threadId: thread.id });
   assert.deepEqual(mcp.data, [{ name: 'scout', status: 'connected', toolCount: 5 }]);
-  assert.equal(f.requests.find(request => request.method === 'mcp/list').params.mode, 'connect');
+  const listed = await until(() => f.requests.find(request => request.method === 'mcp/list'));
+  assert.equal(listed.params.mode, 'connect');
   const account = await f.connection.call('account/read');
   assert.equal(account.account.name, 'Test user');
   await f.connection.call('thread/compact/start', { threadId: thread.id });
-  assert.equal(commands(f).at(-1).params.type, 'compact');
+  const compact = await until(() => commands(f)[0]);
+  assert.equal(compact.params.type, 'compact');
   const compacted = await until(() => f.notifications.find(notification => notification.method === 'item/completed' && notification.params.item.type === 'contextCompaction'));
   const started = f.notifications.find(notification => notification.method === 'item/started' && notification.params.item.id === compacted.params.item.id);
   assert.equal(started.params.item.status, 'inProgress');
