@@ -18,7 +18,14 @@ async function fixture(t) {
   const connection = new ZCodeConnection((...args) => {
     invocations.push(args);
     const child = spawn(process.execPath, [path.join(__dirname, 'fixtures/zcode-server.cjs')], { cwd: args[2]?.cwd || directory, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
-    child.on('message', message => { if (message.request) { requests.push(message.request); records.push({ child, request: message.request }); } });
+    const write = child.stdin.write.bind(child.stdin);
+    child.stdin.write = (line, ...options) => {
+      // Capture requests before their replies can arrive on a different stream.
+      const request = JSON.parse(line);
+      requests.push(request);
+      records.push({ child, request });
+      return write(line, ...options);
+    };
     children.push(child); return child;
   });
   connection.on('notification', notification => notifications.push(notification));
@@ -62,13 +69,11 @@ test('ZCode exposes MCP status, account details, and native compaction', async t
   const f = await fixture(t), thread = await history(f);
   const mcp = await f.connection.call('mcpServerStatus/list', { threadId: thread.id });
   assert.deepEqual(mcp.data, [{ name: 'scout', status: 'connected', toolCount: 5 }]);
-  const listed = await until(() => f.requests.find(request => request.method === 'mcp/list'));
-  assert.equal(listed.params.mode, 'connect');
+  assert.equal(f.requests.find(request => request.method === 'mcp/list').params.mode, 'connect');
   const account = await f.connection.call('account/read');
   assert.equal(account.account.name, 'Test user');
   await f.connection.call('thread/compact/start', { threadId: thread.id });
-  const compact = await until(() => commands(f)[0]);
-  assert.equal(compact.params.type, 'compact');
+  assert.equal(commands(f).at(-1).params.type, 'compact');
   const compacted = await until(() => f.notifications.find(notification => notification.method === 'item/completed' && notification.params.item.type === 'contextCompaction'));
   const started = f.notifications.find(notification => notification.method === 'item/started' && notification.params.item.id === compacted.params.item.id);
   assert.equal(started.params.item.status, 'inProgress');

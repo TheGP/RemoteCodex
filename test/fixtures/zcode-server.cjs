@@ -162,7 +162,7 @@ function command(request) {
 }
 
 readline.createInterface({ input: process.stdin }).on('line', line => {
-  const request = JSON.parse(line); process.send?.({ request });
+  const request = JSON.parse(line);
   if (request.method === 'runtime/capabilities') return respond(request, { protocolVersion: 4, independentPlanState: true, historyFirst: true });
   if (request.method === 'skills/referenceCatalog') return respond(request, { skills: [{ name: 'scout', description: 'Verify an activity', path: request.params.workspace.workspacePath + '/scout skill/SKILL.md', enabled: true }] });
   if (request.method === 'mcp/list') return respond(request, { statuses: { scout: request.params.mode === 'connect' ? { status: 'connected', toolCount: 5 } : { status: 'disconnected', toolCount: 0 } } });
