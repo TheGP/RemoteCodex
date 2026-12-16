@@ -4795,13 +4795,19 @@ async function checks(makeAndroidBridge) {
   await openThread(draftA);
   const editorMessage = { draftId: 'draft-queued-id', text: 'Original queue text', images: [], input: [{ type: 'text', text: 'Original queue text' }], thread: draftA, machine: accessKey(), access: { sandbox: 'read-only', approvalPolicy: 'never' }, mode: 'default' };
   const editorQueue = { key: queueKey(draftA.id), machine: accessKey(), thread: draftA, paused: true, messages: [editorMessage] }; state.queues.set(editorQueue.key, editorQueue);
+  const queueEditor = $('edit-queue-dialog');
+  const closeQueueEditor = async close => {
+    const closed = new Promise(resolve => queueEditor.addEventListener('close', resolve, { once: true }));
+    close();
+    await closed;
+  };
   editQueuedMessage(editorQueue, editorMessage); $('queued-text').value = 'Unfinished queue edit\n'; $('queued-text').dispatchEvent(new Event('input', { bubbles: true }));
-  $('edit-queue-dialog').close(); await new Promise(resolve => setTimeout(resolve, 0));
+  await closeQueueEditor(() => queueEditor.close());
   editQueuedMessage(editorQueue, editorMessage);
   check($('queued-text').value === 'Unfinished queue edit\n' && editorMessage.text === 'Original queue text', 'A queued-message editor draft was lost or changed the queued message before Save');
-  $('cancel-queue-edit').click(); await new Promise(resolve => setTimeout(resolve, 0));
+  await closeQueueEditor(() => $('cancel-queue-edit').click());
   editQueuedMessage(editorQueue, editorMessage); check($('queued-text').value === 'Original queue text', 'Cancel did not explicitly discard the editor draft');
-  $('cancel-queue-edit').click(); await new Promise(resolve => setTimeout(resolve, 0));
+  await closeQueueEditor(() => $('cancel-queue-edit').click());
   state.items.get('draft-edit-prompt').label.querySelector('.edit-message').click();
   $('edited-message').value = 'Unfinished earlier-message edit'; $('edited-message').dispatchEvent(new Event('input', { bubbles: true }));
   closeMessageEdit({ save: true }); await new Promise(resolve => setTimeout(resolve, 0));
