@@ -1704,6 +1704,118 @@ test('Stop for an exact admitted local turn works offline without opening shared
   await assert.rejects(b.history.verify(source.id, true, 'local-turn'), /Peer SSH offline/);
 });
 
+test('a verified local chat can send and stop during an outage, then uploads before handoff', async t => {
+  const f = fixture(t), { a, b } = f, thread = f.create(a);
+  await a.history.tick();
+  const online = await a.history.begin(thread.id);
+  await a.history.started(thread.id, online, { turn: { id: 'online-turn', status: 'inProgress' } });
+  const timeout = new Error('ssh: connect to host warmer port 22: Operation timed out');
+  const bridgeCall = a.shared.bridge.call;
+  a.shared.bridge.call = async (method, args) => {
+    if (method === 'history-end') throw timeout;
+    return bridgeCall(method, args);
+  };
+  await a.history.completed({ threadId: thread.id, turn: { id: 'online-turn' } });
+  a.shared.online = async () => { throw timeout; };
+  b.shared.online = async () => { throw timeout; };
+  await a.history.verify(thread.id, false, undefined, { allowOffline: true });
+  await assert.rejects(b.history.begin(thread.id, 'turn/start', { allowOffline: true }), error => error === timeout);
+  await assert.rejects(a.history.begin(thread.id), error => error === timeout);
+  const offline = await a.history.begin(thread.id, 'turn/start', { allowOffline: true });
+  assert.equal(offline.offline, true);
+  await a.history.started(thread.id, offline, { turn: { id: 'offline-turn', status: 'inProgress' } });
+  await a.history.verify(thread.id, true, 'offline-turn');
+  await assert.rejects(a.history.verify(thread.id, true, 'different-turn'), error => error === timeout);
+
+  a.shared.bridge.call = bridgeCall;
+  a.shared.online = b.shared.online = async () => {};
+  thread.status.type = 'active';
+  thread.turns = [{ id: 'offline-turn', status: 'inProgress' }];
+  await b.history.request(thread.id);
+  await a.history.tick();
+  assert.equal(a.bridgeCalls.some(call => call.method === 'history-release'), false);
+  fs.appendFileSync(thread.path, encode([question(2, 'Question sent offline')]));
+  thread.status.type = 'idle';
+  thread.turns[0].status = 'completed';
+  await a.history.completed({ threadId: thread.id, turn: { id: 'offline-turn' } });
+  await a.history.tick();
+  await a.history.tick();
+  await b.history.read(thread.id);
+  assert.equal(a.history.status().find(owner => owner.id === thread.id).owned, false);
+  assert.match(fs.readFileSync(b.history.record(thread.id).path, 'utf8'), /Question sent offline/);
+  a.shared.online = async () => { throw timeout; };
+  await assert.rejects(a.history.begin(thread.id, 'turn/start', { allowOffline: true }), error => error === timeout);
+});
+
+test('a lost begin acknowledgment can run locally and a lost handoff acknowledgment revokes offline authority', async t => {
+  const f = fixture(t), { a, b } = f, thread = f.create(a);
+  await a.history.tick();
+  const first = await a.history.begin(thread.id);
+  await a.history.started(thread.id, first, { turn: { id: 'first', status: 'completed' } });
+  const previousOwner = a.history.owners.get(thread.id);
+  const bridgeCall = a.shared.bridge.call;
+  a.shared.bridge.call = async (method, args) => {
+    const result = await bridgeCall(method, args);
+    if (method === 'history-begin' || method === 'history-release') throw new Error(`Schedule server request timed out (${method}).`);
+    return result;
+  };
+  const offline = await a.history.begin(thread.id, 'turn/start', { allowOffline: true });
+  assert.equal(offline.offline, true);
+  await a.history.started(thread.id, offline, { turn: { id: 'offline', status: 'completed' } });
+  assert.equal(a.history.runs.has(thread.id), false);
+  await b.history.request(thread.id);
+  await a.history.tick();
+  await assert.rejects(a.history.tick(), /timed out \(history-release\)/);
+  await b.history.refresh();
+  assert.equal(b.history.status().find(owner => owner.id === thread.id).owned, true);
+  a.history.owners.set(thread.id, previousOwner);
+  a.shared.online = async () => { throw new Error('Schedule server is offline.'); };
+  await assert.rejects(a.history.begin(thread.id, 'turn/start', { allowOffline: true }), /Schedule server is offline/);
+});
+
+test('a lost native acknowledgment for an offline turn clears after the native chat becomes idle', async t => {
+  for (const recovery of ['next send', 'ownership handoff']) await t.test(recovery, async t => {
+    const f = fixture(t), { a, b } = f, thread = f.create(a);
+    await a.history.tick();
+    const online = await a.history.begin(thread.id);
+    await a.history.started(thread.id, online, { turn: { id: 'online', status: 'completed' } });
+
+    a.shared.online = async () => { throw new Error('Schedule server is offline.'); };
+    const offline = await a.history.begin(thread.id, 'turn/start', { allowOffline: true });
+    assert.equal(offline.offline, true);
+    a.history.uncertain(thread.id, offline);
+    a.shared.online = async () => {};
+    thread.status.type = 'active';
+    const turn = { id: 'offline', status: 'inProgress' };
+    thread.turns = [turn];
+    if (recovery === 'next send') await assert.rejects(a.history.begin(thread.id), /already has a running task/);
+    else {
+      await b.history.request(thread.id);
+      await a.history.tick();
+      assert.equal(a.bridgeCalls.some(call => call.method === 'history-release'), false);
+    }
+    assert.equal(a.history.runs.get(thread.id), offline);
+
+    fs.appendFileSync(thread.path, encode([question(2, 'Sent while offline')]));
+    thread.status.type = 'idle';
+    turn.status = 'completed';
+    await a.history.completed({ threadId: thread.id, turn });
+    if (recovery === 'next send') {
+      const next = await a.history.begin(thread.id);
+      assert.ok(next.runToken);
+      await a.history.end(thread.id, next);
+    } else {
+      await a.history.tick();
+      await a.history.tick();
+      await b.history.refresh();
+      await b.history.read(thread.id);
+      assert.equal(b.history.owners.get(thread.id).owner, b.shared.state.device);
+      assert.match(fs.readFileSync(b.history.record(thread.id).path, 'utf8'), /Sent while offline/);
+    }
+    assert.equal(a.history.runs.has(thread.id), false);
+  });
+});
+
 test('offline Stop maps a known detached review back to its admitted source, never to a durable-only marker', async t => {
   const f = fixture(t), { a } = f, source = f.create(a), child = randomUUID();
   const run = await a.history.begin(source.id, 'review/start');

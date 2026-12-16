@@ -5,6 +5,11 @@ const { isDeepStrictEqual } = require('node:util');
 const { stateKey, hash, blobGraceMs } = require('./sync-state.cjs');
 const { writePrivate } = require('./shared-schedules.cjs');
 
+const sharedValue = (kind, value) => kind === 'draft' && value?.inheritEffort === true && value.effort !== ''
+  ? { ...value, effort: '' }
+  : value;
+const sameSharedValue = (kind, left, right) => isDeepStrictEqual(sharedValue(kind, left), sharedValue(kind, right));
+
 class ConversationSync {
   constructor({ directory, shared, apply, applyShortcutMove, changed = () => {}, log = () => {} }) {
     Object.assign(this, { directory, shared, apply, applyShortcutMove, changed, log });
@@ -32,8 +37,9 @@ class ConversationSync {
   normalizeQueue() {
     const before = JSON.stringify(this.state.pending), ids = new Map(), roots = new Map();
     this.state.pending = this.state.pending.map(op => op && typeof op === 'object' && !Array.isArray(op) ? op : { original: op });
-    const failures = new Map();
+    const failures = new Map(), parents = new Set();
     for (const op of this.state.pending) {
+      if (op.parent) parents.add(op.parent);
       if (op.retryable && op.retryAt <= Date.now()) { delete op.error; delete op.retryable; delete op.retryAt; }
       try {
         const key = stateKey(op.kind, op.machine, op.id);
@@ -62,10 +68,20 @@ class ConversationSync {
       op.base = null;
       seen.add(op); return check(parent, seen);
     };
-    for (const op of this.state.pending) {
+    this.state.pending = this.state.pending.filter(op => {
       const failure = check(op);
-      if (failure) op.invalid = failure; else delete op.invalid;
-    }
+      if (failure) {
+        op.invalid = failure;
+        return true;
+      }
+      delete op.invalid;
+      if (op.kind !== 'draft' || op.value?.inheritEffort !== true || op.sent) return true;
+      const base = this.state.entries[op.key];
+      if (!op.parent && !parents.has(op.opId) && !op.stale && !this.state.conflicts[op.key]
+          && base?.revision === op.base && sameSharedValue(op.kind, op.value, base?.value)) return false;
+      op.value = sharedValue(op.kind, op.value);
+      return true;
+    });
     return before !== JSON.stringify(this.state.pending);
   }
   queueErrors() {
@@ -113,8 +129,9 @@ class ConversationSync {
     const key = stateKey(kind, machine, id), current = this.state.entries[key];
     const pending = localShortcutMove ? this.state.pending.slice() : this.state.pending;
     const previous = pending.findLast(op => op.key === key);
-    if (seed && (current || previous) || !previous && isDeepStrictEqual(current?.value ?? null, value) && !(kind === 'thread' && value === null && !current)) return;
-    const op = { kind, machine, id, key, opId: randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(value), seed, ...(observedTurn ? { observedTurn } : {}) };
+    if (seed && (current || previous) || !previous && sameSharedValue(kind, current?.value ?? null, value) && !(kind === 'thread' && value === null && !current)) return;
+    if (previous && !stale && kind === 'draft' && value?.inheritEffort === true && sameSharedValue(kind, previous.value, value)) return;
+    const op = { kind, machine, id, key, opId: randomUUID(), base: previous ? null : current?.revision || 0, value: structuredClone(sharedValue(kind, value)), seed, ...(observedTurn ? { observedTurn } : {}) };
     if (stale || previous?.stale) op.stale = true;
     if (localShortcutMove) op.localShortcutMove = true;
     if (previous && (!previous.sent || previous.error)) {
@@ -256,7 +273,7 @@ class ConversationSync {
           const op = this.state.pending.find(op => op.opId === result.opId);
           if (!op) continue;
           if (result.error) { reject(op, result); continue; }
-          if (result.conflict || result.seeded && ['draft', 'shortcuts', 'history', 'note'].includes(op.kind) && !isDeepStrictEqual(op.value, result.current?.value)) {
+          if (result.conflict || result.seeded && ['draft', 'shortcuts', 'history', 'note'].includes(op.kind) && !sameSharedValue(op.kind, op.value, result.current?.value)) {
             if (['unread', 'completion'].includes(op.kind)) {
               this.state.pending = this.state.pending.filter(item => item !== op);
               for (const next of this.state.pending) if (next.parent === op.opId) { next.base = result.current?.revision || 0; delete next.parent; }
@@ -327,7 +344,7 @@ class ConversationSync {
         const result = await this.shared.bridge.call('state-recover', { operation: latest, ancestors: chain.slice(0, -1).map(op => op.opId), base: root.base });
         current();
         if (result.error) reject(latest, result);
-        else if (result.conflict || result.seeded && !isDeepStrictEqual(latest.value, result.current?.value)) this.state.conflicts[root.key] = { remote: result.current };
+        else if (result.conflict || result.seeded && !sameSharedValue(latest.kind, latest.value, result.current?.value)) this.state.conflicts[root.key] = { remote: result.current };
         else {
           this.state.pending = this.state.pending.filter(op => !chain.includes(op));
           for (const next of this.state.pending) if (next.parent === latest.opId) { next.base = result.revision; delete next.parent; }

@@ -97,6 +97,15 @@ function command(request) {
       if (text === 'fail edit after cut') return respond(request, { commandId: envelope.commandId, status: 'failed', revisionAtDecision: value.revision, reasonCode: 'fault.command.executionFailed', message: 'Edit interrupted after branch change' });
     }
     if (payload.text === 'reject this input') return respond(request, { commandId: envelope.commandId, status: 'rejected', revisionAtDecision: value.revision, reasonCode: 'guard.fixture', message: 'Fixture rejected input' });
+    if (payload.requestedDelivery === 'guide') {
+      if (text === 'ignore this guide') return ack(request, envelope, null, 'noop');
+      const running = value.rows.window.findLast(entry => entry.kind === 'turnHeader' && entry.state === 'running');
+      if (running && text !== 'queue this input') {
+        ack(request, envelope, { type: 'inputAccepted', delivery: 'queue', inputId: envelope.commandId });
+        delta(envelope.sessionId, [{ op: 'row.appended', row: row(first, running.turnId, 'userInput', { text, origin: 'realUser', sourceCommandId: envelope.commandId }) }]);
+        return;
+      }
+    }
     ack(request, envelope, editing ? { type: 'editUserQuery', disposition: 'rewind', sessionId: envelope.sessionId } : { type: 'inputAccepted', delivery: text === 'queue this input' ? 'queue' : 'startNow', inputId: 'input-' + envelope.commandId });
     if (editing && text === 'queue edited input') return delta(envelope.sessionId, [{ op: 'state.updated', patch: { queue: { items: [{ sourceCommandId: envelope.commandId, queueItemId: 'queue_' + envelope.commandId, text }], autoDrain: false } } }]);
     if (payload.text === 'queue this input') return;

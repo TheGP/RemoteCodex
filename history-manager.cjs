@@ -7,9 +7,11 @@ const { stateKey, hash } = require('./sync-state.cjs');
 const exportCacheLimit = 24;
 const exportBatchSize = 5;
 const historyPageSize = 50;
+const syncUnavailable = error => /^(?:ssh: connect to host .*: (?:Operation timed out|Connection timed out|Connection refused|No route to host|Network is unreachable)|Schedule server (?:is offline|disconnected|request timed out \([\w-]+\)))\.?$/i.test(error.message);
 
 class HistoryManager {
   exportCache = new Map();
+  offlineEpochs = new Map();
   syncIntervalMs = 0;
   nextSyncAt = 0;
   constructor(state) { this.state = state; this.queue = new Map(); this.owners = new Map(); this.importing = new Map(); this.cachedLoads = new Map(); this.starting = new Set(); this.completionThreads = new Map(); this.runs = new Map(); this.completedTurns = new Map(); this.errors = new Map(); this.recoveryRetries = new Map(); this.repairAttempts = new Map(); this.forced = new Set(); this.reasoningErrors = new Map(); }
@@ -30,7 +32,7 @@ class HistoryManager {
       for (const op of sync.state.pending) if (op.kind === 'history' && op.machine === this.state.machine()) this.queue.set(op.id, { id: op.id }); }
     sync.state.localHistory ||= {};
     if (this.aliasSession !== this.state.connection.session || this.aliasNativeSession !== this.nativeSession || this.aliasKey !== key) {
-      this.cachedLoads.clear(); this.starting.clear(); this.runs.clear(); this.completionThreads.clear(); this.completedTurns.clear(); this.reasoningErrors.clear(); this.recoveryRetries.clear();
+      this.cachedLoads.clear(); this.starting.clear(); this.runs.clear(); this.offlineEpochs.clear(); this.completionThreads.clear(); this.completedTurns.clear(); this.reasoningErrors.clear(); this.recoveryRetries.clear();
       this.state.connection.setThreadAliases?.(sync.state.localHistory);
       this.aliasSession = this.state.connection.session; this.aliasNativeSession = this.nativeSession; this.aliasKey = key;
     }
@@ -268,6 +270,11 @@ class HistoryManager {
     const record = this.record(id), authority = record?.authority;
     return Boolean(owner?.owner === this.state.shared.state.device && authority?.device === owner.owner && authority.epoch === owner.epoch && authority.nativeId === (record.nativeId || id) && authority.home === this.home);
   }
+  offlineOwner(id) {
+    const owner = this.owners.get(id), record = this.record(id);
+    if (owner && !owner.requested && this.offlineEpochs.get(id) === owner.epoch && this.hasAuthority(id, owner) &&
+        !this.importing.has(id) && !record.pendingReview && this.stamp(record.path)) return owner;
+  }
   async loadCached(id) {
     const context = this.context();
     if (this.cachedLoads.has(id)) return this.cachedLoads.get(id);
@@ -377,23 +384,32 @@ class HistoryManager {
     sync.state.localHistory[id] = { ...record, path: native.path, authority: { device: owner.owner, epoch: owner.epoch, nativeId, home: this.home } };
     sync.save(); this.state.changed();
   }
-  async verify(id, stop = false, turnId, { loadHistory = true, recoverBusy = false } = {}) {
+  async verify(id, stop = false, turnId, { loadHistory = true, recoverBusy = false, allowOffline = false } = {}) {
     if (!this.enabled || id.startsWith('agent:')) return;
-    this.context();
+    const context = this.context();
     if (stop && typeof turnId === 'string' && turnId) {
       const source = this.completionThreads.get(id) || id, run = this.runs.get(source), owner = this.owners.get(source);
-      if (run?.runToken && this.current(run) && run.threadId === id && run.turnId === turnId && run.epoch === owner?.epoch && run.runToken === owner?.run_token && this.hasAuthority(source, owner) && run.nativeId === (this.record(source)?.nativeId || source) && run.threadNativeId === (this.record(id)?.nativeId || id)) return;
+      if (run && this.current(run) && run.threadId === id && run.turnId === turnId && run.epoch === owner?.epoch &&
+          (run.offline ? this.offlineEpochs.get(source) === owner.epoch : run.runToken && run.runToken === owner.run_token) &&
+          this.hasAuthority(source, owner) && run.nativeId === (this.record(source)?.nativeId || source) && run.threadNativeId === (this.record(id)?.nativeId || id)) return;
     }
     if (this.importing.has(id)) await this.importing.get(id);
-    const owner = await this.ownership(id), context = this.context();
-    if (stop && owner.owner === this.state.shared.state.device) return;
-    if (!loadHistory && owner.busy && (!recoverBusy || this.starting.has(id) || !await this.recover(id, owner))) throw new Error(`Stop the running task before ${recoverBusy ? 'repairing' : 'archiving'} this conversation.`);
-    await this.state.shared.bridge.call('history-verify', { machine: context.machine, id, epoch: owner.epoch });
+    let owner;
+    try {
+      owner = await this.ownership(id);
+      if (!this.current(context)) throw new Error('Conversation sync connection changed.');
+      if (stop && owner.owner === this.state.shared.state.device) return;
+      if (!loadHistory && owner.busy && (!recoverBusy || this.starting.has(id) || !await this.recover(id, owner))) throw new Error(`Stop the running task before ${recoverBusy ? 'repairing' : 'archiving'} this conversation.`);
+      await this.state.shared.bridge.call('history-verify', { machine: context.machine, id, epoch: owner.epoch });
+    } catch (error) {
+      if (allowOffline && this.current(context) && syncUnavailable(error) && this.offlineOwner(id)) return;
+      throw error;
+    }
     if (!this.current(context)) throw new Error('Conversation sync connection changed.');
     if (loadHistory) await this.authorizeLocal(id, owner);
     if (!this.current(context)) throw new Error('Conversation sync connection changed.');
   }
-  async begin(id, operation = 'turn/start', { repairReasoning = false, delivery } = {}) {
+  async begin(id, operation = 'turn/start', { repairReasoning = false, delivery, allowOffline = false } = {}) {
     if (!this.enabled || id.startsWith('agent:')) return null;
     if (!['turn/start', 'review/start', 'thread/compact/start'].includes(operation)) throw new Error('Unsupported conversation task.');
     const reservation = { ...this.context(), id, operation };
@@ -431,8 +447,17 @@ class HistoryManager {
         this.record(id).pendingReview = { operation, delivery, epoch: reservation.epoch, runToken: reservation.runToken, nativeId: reservation.nativeId, home: this.home, threadId: reservation.threadId };
         this.state.sync.save();
       }
-      this.owners.set(id, result); return reservation;
+      this.owners.set(id, result);
+      if (operation === 'turn/start') this.offlineEpochs.set(id, owner.epoch);
+      return reservation;
     } catch (error) {
+      if (allowOffline && operation === 'turn/start' && this.current(reservation) && this.runs.get(id) === reservation && syncUnavailable(error)) {
+        const owner = this.offlineOwner(id);
+        if (owner) {
+          this.state.sync.failed(error);
+          return Object.assign(reservation, { epoch: owner.epoch, offline: true, nativeId: this.record(id).nativeId || id });
+        }
+      }
       if (operation === 'review/start' && reservation.runToken) await this.end(id, reservation).catch(failure => this.state.sync.log('conversation.history.release.failed', { threadId: id, error: failure.message }));
       if (this.runs.get(id) === reservation) { this.starting.delete(id); this.runs.delete(id); }
       throw error;
@@ -473,7 +498,14 @@ class HistoryManager {
     if (!this.enabled || id.startsWith('agent:') || !reservation || !this.current(reservation)) return;
     if (reservation.ending) return reservation.ending;
     const ending = (async () => {
-      const result = await this.state.shared.bridge.call('history-end', { machine: reservation.machine, id, epoch: reservation.epoch, runToken: reservation.runToken });
+      let result;
+      if (!reservation.offline) {
+        try { result = await this.state.shared.bridge.call('history-end', { machine: reservation.machine, id, epoch: reservation.epoch, runToken: reservation.runToken }); }
+        catch (error) {
+          if (reservation.operation !== 'turn/start' || this.runs.get(id) !== reservation || !this.current(reservation) || !syncUnavailable(error)) throw error;
+          this.state.sync.failed(error);
+        }
+      }
       if (!this.current(reservation)) return;
       const active = this.runs.get(id);
       if (active === reservation || reservation.runToken && active?.runToken === reservation.runToken) {
@@ -481,7 +513,7 @@ class HistoryManager {
         if (active.threadId !== id) this.completionThreads.delete(active.threadId);
       }
       // An older completion must not overwrite the cached state of a newer run.
-      if (!this.runs.has(id) || this.runs.get(id).runToken === result.run_token) this.owners.set(id, result);
+      if (result && (!this.runs.has(id) || this.runs.get(id).runToken === result.run_token)) this.owners.set(id, result);
       const record = this.record(id);
       if (record?.pendingReview?.epoch === reservation.epoch && record.pendingReview.runToken === reservation.runToken) { delete record.pendingReview; this.state.sync.save(); }
       this.queue.set(id, { id }); this.state.changed();
@@ -515,7 +547,7 @@ class HistoryManager {
     const result = await this.end(id, { ...context, epoch: owner.epoch, runToken: owner.run_token });
     if (!this.current(context) || !result || result.busy) return false;
     if (this.runs.get(id) === run) {
-      if (run?.runToken) {
+      if (run?.runToken || run?.offline) {
         this.runs.delete(id); this.starting.delete(id);
         if (run.threadId !== id) this.completionThreads.delete(run.threadId);
       }
@@ -653,7 +685,8 @@ class HistoryManager {
           const owner = knownOwner || await this.ownership(id);
           if (owner.owner !== this.state.shared.state.device) { this.recoveryRetries.delete(id); progress++; continue; }
           if (this.starting.has(id)) { this.queue.set(id, thread); continue; }
-          const needsRecovery = owner.busy;
+          const run = this.runs.get(id);
+          const needsRecovery = owner.busy || (run?.offline && !run.turnId);
           if (needsRecovery) {
             if (knownOwner) remaining--;
             if (!await this.recover(id, owner)) { this.queue.set(id, thread); continue; }
@@ -745,7 +778,7 @@ class HistoryManager {
     if (changedRevision) sync.save();
     for (const { id, thread, owner, key } of exported) {
       const record = this.record(id), manifest = this.manifest(id);
-      const eligible = () => !this.archived(id) && !this.queue.has(id) && !this.starting.has(id) && !this.state.historyBlocked?.(id) &&
+      const eligible = () => !this.archived(id) && !this.queue.has(id) && !this.starting.has(id) && !this.runs.get(id)?.offline && !this.state.historyBlocked?.(id) &&
         !sync.state.pending.some(op => op.key === key) && !sync.state.conflicts[key] && this.record(id) === record && this.manifest(id)?.digest === manifest?.digest;
       if (!owner.requested || !record?.digest || record.digest !== manifest?.digest || !eligible()) continue;
       if (this.state.connection.supports('thread/goal/get', 'codex')) {
@@ -756,6 +789,8 @@ class HistoryManager {
       const fresh = (await this.state.connection.call('thread/read', { threadId: id, includeTurns: false })).thread;
       if (!this.current(context)) return;
       if (fresh.status?.type === 'active' || fresh.path !== record.path || this.stamp(fresh.path) !== record.stamp || !eligible()) { this.observe(fresh); continue; }
+      // A lost reply may still have transferred ownership.
+      this.offlineEpochs.delete(id);
       const next = await this.state.shared.bridge.call('history-release', { machine: context.machine, id, epoch: owner.epoch, digest: manifest.digest });
       if (!this.current(context)) return;
       this.owners.set(id, next); this.state.changed();

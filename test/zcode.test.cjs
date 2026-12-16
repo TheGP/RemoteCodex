@@ -99,12 +99,23 @@ test('A selected ZCode skill keeps its path through a same-name collision and ed
   assert.equal(commands(f).at(-1).params.payload.newText, `[$scout](<${scout.path}>)—verify an older draft`);
 });
 
-test('ZCode leaves steering disabled when native delivery cannot target a specific turn', async t => {
+test('ZCode guides the current turn in the selected session and accepts native follow-up delivery', async t => {
   const f = await fixture(t), thread = await history(f);
+  assert.ok(zcodeMethods.includes('turn/steer'));
   const { turn } = await f.connection.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold this input' }] });
-  assert.ok(!zcodeMethods.includes('turn/steer'));
-  await assert.rejects(f.connection.call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'Follow-up' }] }), /ZCode does not support turn\/steer/);
-  assert.equal(commands(f).filter(request => request.params.type === 'sendText').length, 1);
+  const steer = text => f.connection.call('turn/steer', { threadId: thread.id, expectedTurnId: 'a previous turn', input: [{ type: 'text', text }] });
+  assert.equal((await steer('Change direction')).turn.status, 'queued');
+  const sent = await until(() => commands(f).find(request => request.params.payload.text === 'Change direction'));
+  assert.equal(sent.params.sessionId, 'history-session');
+  assert.deepEqual(sent.params.payload, { text: 'Change direction', requestedDelivery: 'guide' });
+  const guided = await until(() => f.notifications.find(event => event.method === 'item/started' && event.params.item?.content?.[0]?.text === 'Change direction'));
+  assert.equal(guided.params.turnId, turn.id);
+  assert.equal((await steer('queue this input')).turn.status, 'queued');
+  await assert.rejects(steer('ignore this guide'), /did not accept/);
+  await f.connection.call('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+  const followUp = await steer('Start a follow-up');
+  assert.notEqual(followUp.turn.id, turn.id);
+  assert.equal(commands(f).filter(request => request.params.type === 'sendText' && request.params.payload.requestedDelivery === 'guide').length, 4);
 });
 
 test('ZCode review enforces Plan permissions with full access selected and guards review history', async t => {
@@ -560,6 +571,9 @@ test('ZCode uses each model\'s native default reasoning when no effort was selec
   await f.connection.call('turn/start', { threadId: created.thread.id, model: modelId('fixture', 'model-a'), input: [{ type: 'text', text: 'Use default reasoning' }] });
   const send = await until(() => commands(f).find(request => request.params.type === 'sendText'));
   assert.equal(send.params.payload.modelSelection.options.reasoningLevel, 'high');
+  await f.connection.call('turn/start', { threadId: created.thread.id, effort: 'low', input: [{ type: 'text', text: 'Use the chosen reasoning with the default model' }] });
+  const chosen = await until(() => commands(f).filter(request => request.params.type === 'sendText').at(1));
+  assert.equal(chosen.params.payload.modelSelection.options.reasoningLevel, 'low');
   const before = commands(f).length;
   await assert.rejects(f.connection.call('turn/start', { threadId: created.thread.id, model: modelId('fixture', 'model-a'), effort: 'unsupported', input: [{ type: 'text', text: 'Invalid reasoning' }] }), /reasoning|support/i);
   assert.equal(commands(f).length, before);

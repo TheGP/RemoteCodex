@@ -8,7 +8,7 @@ const { rendererMethods, connectionKey } = require('../../providers.cjs');
 const { CodexConnection, connectionOptions } = require('../../transport.cjs');
 const { SharedScheduleDatabase } = require('../../shared-schedules-host.cjs');
 const { SharedSchedules, sharingOptions, serverKey, writePrivate } = require('../../shared-schedules.cjs');
-const { ScheduleStore } = require('../../scheduler.cjs');
+const { ScheduleStore, scheduleDraftSource } = require('../../scheduler.cjs');
 const { normalizeShortcuts, reorderShortcuts, validateMessagePin } = require('../../preferences.cjs');
 const { stateKey } = require('../../sync-state.cjs');
 
@@ -80,7 +80,7 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
   let runner;
   const bridge = {
     child: true, now: Date.now, async connect() {}, close() {},
-    async call(method, params) { return store.request(method, method === 'list' ? { machine: config.machine } : params, runner.state.device).result; }
+    async call(method, params) { return store.request(method, method === 'list' ? { ...params, machine: config.machine } : params, runner.state.device).result; }
   };
   if (registered) {
     runner = new SharedSchedules({
@@ -121,7 +121,6 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
       socket.write(json + '\n');
     };
     const callStore = (method, params) => store.request(method, params, owner).result;
-    const profileTasks = () => callStore('list', { machine: config.machine }).map(task => ({ ...task, shared: true }));
     const task = id => {
       const saved = store.get(id);
       if (!saved || saved.machine !== config.machine) throw new Error('Schedule not found in this profile.');
@@ -179,7 +178,7 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
         const agent = { id: 'codex', name: 'Codex', enabled: true, available: true, connected: true, methods: rendererMethods.filter(method => rpcMethods.includes(method)) };
         const { host, port, cwd } = config.options;
         return { protocol: 1, mode: 'ssh', sharedServer: true, host, port, cwd, machine: config.machine, agents: [agent],
-          serverScheduling: registered, scheduleRunNow: true, ...(p.setupCheck === true && { pid: process.pid }) };
+          serverScheduling: registered, scheduleRunNow: true, scheduleDraftMatching: true, ...(p.setupCheck === true && { pid: process.pid }) };
       }
       if (!initialized || !connection.ready) throw new Error('Connect to the shared Codex server first.');
       if (method === 'rpc') {
@@ -221,7 +220,21 @@ function createCompanion(config, makeConnection = () => createAgentPool(config),
         } else throw new Error('Unsupported shared mobile preference.');
         return preferences(pins());
       }
-      if (method === 'schedules') return profileTasks();
+      if (method === 'schedules') {
+        const result = callStore('list', { machine: config.machine, after: p.after, revision: p.revision });
+        const markShared = task => ({ ...task, shared: true });
+        if (Array.isArray(result)) return result.map(markShared);
+        return result.unchanged ? result : { ...result, tasks: result.tasks.map(markShared) };
+      }
+      if (method === 'scheduleIdentity') {
+        const sourceId = scheduleDraftSource({ machine: config.machine, draftId: p.draftId });
+        if (!sourceId || typeof p.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(p.id)) throw new Error('Invalid schedule draft identity.');
+        const saved = store.get(p.id);
+        if (!saved || saved.machine !== config.machine || saved.threadId !== p.threadId) return null;
+        if (saved.message?.draftId) return { matches: saved.message.draftId === p.draftId };
+        if (typeof saved.sourceId !== 'string' || !saved.sourceId.startsWith('draft:')) return null;
+        return { matches: saved.sourceId === sourceId || saved.sourceId === `draft:${JSON.stringify([config.machine, null, p.draftId])}` };
+      }
       if (method === 'scheduleCreate') {
         if (!registered || p.message?.machine !== config.machine || !/^[0-9a-f-]{36}$/i.test(p.id ?? '')) throw new Error('Server scheduling is unavailable or the message belongs to another profile.');
         const { thread } = await connection.call('thread/read', { threadId: p.message.thread?.id, includeTurns: false });

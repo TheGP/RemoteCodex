@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { connectionOptions: machineOptions } = require('./transport.cjs');
 
-const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/interrupt', 'queue/delete', 'queue/resume', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read'];
+const zcodeMethods = ['model/list', 'collaborationMode/list', 'thread/list', 'thread/read', 'thread/start', 'thread/resume', 'thread/name/set', 'thread/turns/list', 'thread/edit', 'thread/compact/start', 'review/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'queue/delete', 'queue/resume', 'fs/readDirectory', 'fs/readFile', 'skills/list', 'mcpServerStatus/list', 'account/read', 'account/rateLimits/read'];
 const MAX_FRAME = 32 * 1024 * 1024;
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const namespace = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -555,7 +555,8 @@ class ZCodeConnection extends EventEmitter {
       const executionId = slot.state.control.activeWorks?.find(work => work.foregroundExecutionId)?.foregroundExecutionId;
       await runtime.command(target.sessionId, 'stop', executionId ? { expectedForegroundExecutionId: executionId } : {}); return {};
     }
-    if (['turn/start', 'thread/edit', 'review/start'].includes(method)) {
+    if (['turn/start', 'turn/steer', 'thread/edit', 'review/start'].includes(method)) {
+      const steering = method === 'turn/steer';
       const editing = method === 'thread/edit';
       const reviewing = method === 'review/start';
       if (runtime.reviews.has(target.sessionId)) {
@@ -632,8 +633,10 @@ class ZCodeConnection extends EventEmitter {
       }
       const attachments = [];
       for (const part of input.filter(part => ['image', 'localImage'].includes(part.type))) attachments.push(await runtime.upload(target.sessionId, part));
-      const model = params.collaborationMode?.settings?.model || params.model;
-      const selection = model ? this.selection(model, params.collaborationMode?.settings?.reasoning_effort || params.effort) : undefined;
+      const effort = params.collaborationMode?.settings?.reasoning_effort || params.effort;
+      const model = params.collaborationMode?.settings?.model || params.model
+        || (effort && slot.state.config?.model ? modelId(slot.state.config.provider, slot.state.config.model) : undefined);
+      const selection = model ? this.selection(model, effort) : undefined;
       if (runtime.reviews.has(target.sessionId)) throw new Error('Wait for the read-only review to finish before sending another message.');
       if (editing) requireIdle();
       let ack;
@@ -643,8 +646,10 @@ class ZCodeConnection extends EventEmitter {
         ack = await runtime.command(target.sessionId, editing ? 'editUserQuery' : 'sendText', {
           ...(editing ? { target: { rowId: editRow.rowId, entityId: editRow.entityId }, newText: text, workspaceMode: 'preserve' } : { text }),
           ...(attachments.length ? { attachments } : {}), ...(selection ? { modelSelection: selection } : {}),
-          planEnabled: reviewing || params.collaborationMode?.mode === 'plan',
-          mode: !reviewing && params.sandboxPolicy?.type === 'dangerFullAccess' ? 'yolo' : 'build',
+          ...(steering ? { requestedDelivery: 'guide' } : {
+            planEnabled: reviewing || params.collaborationMode?.mode === 'plan',
+            mode: !reviewing && params.sandboxPolicy?.type === 'dangerFullAccess' ? 'yolo' : 'build'
+          }),
           ...(reviewing ? { toolDisallowlist: reviewDisabledTools } : {})
         }, review?.commandId);
       } catch (error) {
@@ -655,6 +660,7 @@ class ZCodeConnection extends EventEmitter {
         if (editing && !['rejected', 'stale'].includes(error.nativeStatus)) throw unconfirmedEdit(error);
         throw error;
       }
+      if (steering && ack.status === 'noop') throw new Error('ZCode did not accept the steering message.');
       if (review && ack.status === 'noop') {
         if (runtime.reviews.get(target.sessionId) === review) runtime.reviews.delete(target.sessionId);
         throw new Error('ZCode did not start the review.');

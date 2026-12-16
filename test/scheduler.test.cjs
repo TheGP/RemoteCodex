@@ -92,6 +92,37 @@ test('composer schedules preserve attachments, skills, settings, and machine ide
   assert.equal(restored.list().find(task => task.id === remoteTask.id).status, 'sent');
 });
 
+test('composer schedule retries reuse the saved task across restarts and outbox import', t => {
+  const { store, now } = fixture(t);
+  const message = { draftId: 'schedule-draft', machine: 'access:local', thread, text: 'Send later', images: [], input: [{ type: 'text', text: 'Send later' }], access: { approvalPolicy: 'never', sandbox: 'read-only' }, mode: 'default', turnSettings: { threadId: thread.id } };
+  const first = store.enqueue(message, 2, now, 'shared');
+  assert.equal(store.enqueue(message, 2, now + 1000, 'shared').id, first.id);
+  store.update(first.id, { sharedImported: true, message: null });
+  const restored = new ScheduleStore(store.file);
+  const retry = restored.enqueue(message, 2, now + 2000, 'shared');
+  assert.equal(retry.id, first.id);
+  assert.equal(retry.runAt, first.runAt);
+  assert.equal(restored.list().length, 1);
+  assert.notEqual(restored.enqueue({ ...message, draftId: 'new-draft' }, 2, now, 'shared').id, first.id);
+  assert.notEqual(restored.enqueue({ ...message, machine: 'access:other' }, 2, now, 'shared').id, first.id);
+  assert.equal(restored.enqueue(message, 2, now, 'other-server').id, first.id);
+  const edited = { ...message, text: 'Edited after restart', input: [{ type: 'text', text: 'Edited after restart' }] };
+  assert.throws(() => restored.enqueue(edited, 2, now, 'shared'), /already exists for this draft/);
+  assert.equal(restored.get(first.id).prompt, message.text);
+
+  const legacyMessage = { ...message, draftId: 'legacy-draft' };
+  const legacy = restored.add(thread, { prompt: message.text, delay_seconds: 7200 }, null, now, legacyMessage, 'shared');
+  const legacyRetry = restored.enqueue(legacyMessage, 2, now + 1000, 'shared');
+  assert.equal(legacyRetry.id, legacy.id);
+  restored.update(legacy.id, { sharedImported: true, message: null });
+  assert.equal(new ScheduleStore(store.file).enqueue(legacyMessage, 2, now + 2000, 'shared').id, legacy.id);
+  const previousMessage = { ...message, draftId: 'previous-local-draft' };
+  const oldKey = 'draft:' + JSON.stringify([message.machine, null, previousMessage.draftId]);
+  const previous = restored.add(thread, { prompt: message.text, delay_seconds: 7200 }, oldKey, now, previousMessage);
+  restored.update(previous.id, { sharedTo: 'shared', sharedImported: true, message: null });
+  assert.equal(new ScheduleStore(store.file).enqueue(previousMessage, 2, now + 2000, 'shared').id, previous.id);
+});
+
 test('editing a pending schedule retains its identity, attachments and turn settings, survives reload and sends once at the new time', async t => {
   const f = fixture(t);
   const image = { name: 'preview.png', url: 'data:image/png;base64,AA==' };

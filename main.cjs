@@ -296,6 +296,7 @@ app.whenReady().then(async () => {
     if (typeof id !== 'string' || !id || id.length > 200) throw new Error('Invalid schedule identity.');
     if (!connection.ready) throw new Error('Connect to the message’s machine before sending it.');
     const machine = scheduleMachine(), task = schedules.tasks.find(task => task.id === id);
+    if (task?.sharedConflict) throw new Error(task.sharedConflict);
     if (shared.owns(id)) await shared.runNow(id, machine);
     else {
       if (!task || (task.machine || 'access:local') !== machine) throw new Error('Open this scheduled message on its original machine.');
@@ -326,7 +327,7 @@ app.whenReady().then(async () => {
     const threadId = [...editLocks].find(([, value]) => value === token)?.[0];
     if (!threadId) throw new Error('Reopen the scheduled message editor before saving.');
     await shared.verify(token);
-    const task = await shared.bridge.call('get', { id, token });
+    const task = await shared.bridge.call('get', { id: shared.acceptedId(id), token });
     if (task.machine !== scheduleMachine() || task.threadId !== threadId) throw new Error('Open this scheduled message in its original conversation.');
     return task;
   };
@@ -521,7 +522,8 @@ app.whenReady().then(async () => {
         await conversations.history.read(threadId, { refresh: refreshHistory });
       }
       if (method === 'thread/archive') await conversations.history.verify(params.threadId, false, undefined, { loadHistory: false });
-      else if (['thread/resume', 'turn/steer', 'turn/interrupt', 'thread/revert', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update'].includes(method)) await conversations.history.verify(params.threadId, method === 'turn/interrupt', method === 'turn/interrupt' ? params.turnId : undefined);
+      else if (method === 'thread/resume' || method === 'turn/steer') await conversations.history.verify(params.threadId, false, undefined, { allowOffline: true });
+      else if (['turn/interrupt', 'thread/revert', 'thread/name/set', 'thread/settings/update', 'thread/metadata/update'].includes(method)) await conversations.history.verify(params.threadId, method === 'turn/interrupt', method === 'turn/interrupt' ? params.turnId : undefined);
       if (connection.session !== rpcSession || scheduleMachine() !== rpcMachine || shared.key !== rpcSyncKey) throw new Error('Conversation connection changed. Try again.');
     }
     if (shared.enabled && method === 'thread/list' && params?.projectId?.includes('sync-project:')) return { data: conversations.threads([], params.projectId, params.searchTerm), nextCursor: null };
@@ -604,7 +606,11 @@ app.whenReady().then(async () => {
           if (threads.length) event.sender.send('notification', { method: 'thread/search/titles', params: { searchPreview, threads } });
         } catch (error) { diagnostic.write('threads.search-preview.failed', { error: error.message }); }
       } } : context;
-    const reservation = params?.threadId && ['turn/start', 'review/start', 'thread/compact/start'].includes(method) ? await conversations.history.begin(params.threadId, method, { repairReasoning: method === 'turn/start' && context?.repairReasoning === true, ...(method === 'review/start' ? { delivery: params.delivery } : {}) }) : null;
+    const reservation = params?.threadId && ['turn/start', 'review/start', 'thread/compact/start'].includes(method) ? await conversations.history.begin(params.threadId, method, {
+      repairReasoning: method === 'turn/start' && context?.repairReasoning === true,
+      ...(method === 'turn/start' ? { allowOffline: true } : {}),
+      ...(method === 'review/start' ? { delivery: params.delivery } : {})
+    }) : null;
     try { result = await connection.call(method, params, undefined, searchContext); }
     catch (error) {
       if (error.providerErrors?.length && ['model/list', 'collaborationMode/list', 'thread/list', 'project/list'].includes(method)) {

@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { StringDecoder } = require('node:string_decoder');
 const { isDeepStrictEqual } = require('node:util');
 const { connectionOptions } = require('./transport.cjs');
+const { checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, validateScheduledMessage } = require('./scheduler.cjs');
 const defaultFolder = '~/.local/share/remote-codex/schedule-sync';
 const historyRecoveryMs = 5 * 60000;
 const historyRetryMs = 60000;
@@ -97,7 +98,7 @@ class ScheduleBridge {
         const request = this.pending.get(message.id);
         if (!request) continue;
         this.pending.delete(message.id); clearTimeout(request.timer);
-        if (message.error) request.reject(new Error(message.error));
+        if (message.error) request.reject(Object.assign(new Error(message.error), { code: message.code }));
         else { this.clockOffset = message.serverNow - Date.now(); request.resolve(message.result); }
       }
     });
@@ -173,6 +174,7 @@ class SharedSchedules {
       this.state = { ...data, options: sharingOptions(data.options) };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     this.bridge = bridge || new ScheduleBridge(this.state.device);
+    this.refreshGeneration = 0;
     this.locks = new Map(); this.editing = new Set(); this.retry = new Map(); this.finished = new Set(); this.receiptChecks = new Map(); this.error = null;
     this.timer = setInterval(() => this.renew().catch(error => this.failed(error)), 20000); this.timer.unref();
   }
@@ -192,13 +194,16 @@ class SharedSchedules {
     const shared = this.tasks();
     return [...this.store.summaries().filter(task => !task.sharedTo || !task.sharedImported && !shared.some(saved => saved.id === task.id)), ...shared];
   }
-  owns(id) { return this.tasks().some(task => task.id === id) || this.store.tasks.some(task => task.id === id && task.sharedTo); }
+  owns(id) { return this.tasks().some(task => task.id === id) || this.store.tasks.some(task => task.id === id && task.sharedTo && !task.sharedConflict); }
+  acceptedId(id) {
+    return this.store.tasks.find(task => task.id === id && task.sharedTo === this.key)?.sharedId ?? id;
+  }
   failed(error) { if (this.error === error.message) return; this.log('schedule.sync.failed', { error: error.message }); this.error = error.message; this.changed(); }
   async configure(value) {
     const options = sharingOptions(value);
     if (this.enabled && this.state.receipts.length && !this.running && !this.changing && !this.bridge.busy) { await this.online(); await this.flushReceipts(false); }
     if (this.running || this.changing || this.bridge.busy || this.bridge.connecting || this.bridge.pending?.size || this.locks.size || this.state.receipts.length) throw new Error('Wait for schedule sync to finish and close message editors before changing sharing.');
-    if (serverKey(options) !== this.key && this.store.tasks.some(task => task.status === 'pending' && task.sharedTo === this.key && !task.sharedImported)) throw new Error('Finish uploading scheduled messages before choosing another server or folder.');
+    if (serverKey(options) !== this.key && this.store.tasks.some(task => task.status === 'pending' && task.sharedTo === this.key && !task.sharedImported && !task.sharedConflict)) throw new Error('Finish uploading scheduled messages before choosing another server or folder.');
     if (serverKey(options) !== this.key && this.tasks().some(task => ['pending', 'claimed', 'sending', 'unconfirmed'].includes(task.status) || task.active)) throw new Error('Cancel or finish shared schedules before choosing another server or folder.');
     this.changing = true;
     try {
@@ -216,52 +221,110 @@ class SharedSchedules {
     if (this.state.options !== options) throw new Error('Schedule storage changed. Try again.');
   }
   async refresh() {
-    const key = this.key;
+    const generation = ++this.refreshGeneration, options = this.state.options, key = this.key;
     await this.online();
-    const tasks = await this.bridge.call('list');
-    if (this.key !== key) throw new Error('Schedule storage changed. Try again.');
+    const args = { revision: this.state.server === key && !this.dirty ? this.listRevision : undefined };
+    let snapshot = await this.list(args);
+    if (!snapshot && generation === this.refreshGeneration && this.state.options === options) snapshot = await this.list(args);
+    if (this.closed || this.state.options !== options) throw new Error('Schedule storage changed. Try again.');
+    if (!snapshot || generation !== this.refreshGeneration) return;
+    const tasks = snapshot.unchanged ? this.state.tasks : snapshot.tasks;
     const changed = this.state.server !== key || !isDeepStrictEqual(this.state.tasks, tasks);
     const recovered = Boolean(this.error);
     if (changed || this.dirty) { this.state.server = key; this.state.tasks = tasks; this.save(); }
+    this.listRevision = snapshot.revision;
     this.error = null;
     if (changed || recovered) this.changed();
-    return this.tasks();
+  }
+  async list(options = {}) {
+    const tasks = [];
+    let after = '', revision;
+    do {
+      const page = await this.bridge.call('list', { ...options, after });
+      if (Array.isArray(page)) return { tasks: page };
+      if (page.unchanged) return page;
+      if (after && revision !== page.revision) return null;
+      revision = page.revision;
+      tasks.push(...page.tasks);
+      after = page.next;
+    } while (after !== null);
+    return { tasks, revision };
   }
   async migrate(id) {
     let changed = false;
     try {
-      for (const task of this.store.list().filter(task => (!id || task.id === id) && task.status === 'pending' && !task.sharedImported && (!task.sharedTo || task.sharedTo === this.key))) {
+      for (const task of this.store.list().filter(task => (!id || task.id === id) && task.status === 'pending' && !task.sharedImported && !task.sharedConflict && (!task.sharedTo || task.sharedTo === this.key))) {
         if (!task.sharedTo) this.store.update(task.id, { sharedTo: this.key });
-        const saved = await this.bridge.call('import', { task });
+        let saved;
+        try { saved = await this.bridge.call('import', { task }); }
+        catch (error) {
+          if (error.code !== scheduleDraftConflict) throw error;
+          this.store.update(task.id, { sharedConflict: error.message });
+          changed = true;
+          if (id) throw error;
+          continue;
+        }
         const { message, ...summary } = saved;
         if (!saved.retired) {
+          this.refreshGeneration++;
+          this.listRevision = undefined;
           this.state.server = this.key;
           this.state.tasks = [...this.state.tasks.filter(entry => entry.id !== saved.id), summary]; this.save();
         }
-        this.store.update(task.id, { sharedImported: true, message: null });
+        this.store.update(task.id, { sharedImported: true, message: null, ...(saved.id !== task.id && { sharedId: saved.id }) });
         changed = true;
+        if (id) return saved;
       }
     } finally { if (changed) this.changed(); }
   }
   async create(message, hours) {
     await this.online();
-    const task = this.store.enqueue(message, hours, this.bridge.now(), this.key);
+    const key = this.key;
+    const sourceId = scheduleDraftSource(message);
+    if (sourceId) validateScheduledMessage(message, hours);
+    const local = sourceId && this.store.findDraftSchedule(message);
+    const uploading = local?.sharedTo === key && local.status === 'pending' && !local.sharedImported && !local.sharedConflict;
+    const legacyIds = sourceId ? this.store.tasks.filter(task => task.machine === message.machine && task.threadId === message.thread?.id &&
+      task.sharedTo === key && task.sharedImported && !task.sourceId).map(task => task.id) : [];
+    if (sourceId && !uploading && (legacyIds.length || message.scheduleHours)) {
+      const found = await this.bridge.call('find-draft-schedule', { machine: message.machine, threadId: message.thread.id, draftId: message.draftId, legacyIds });
+      if (!this.enabled || this.key !== key) throw new Error('Schedule storage changed. Try again.');
+      const hasLegacyCheck = typeof found?.unidentifiedLegacy === 'boolean';
+      const accepted = hasLegacyCheck ? found.task : found;
+      if (accepted) {
+        const requestHash = checkScheduleRetry(accepted, message);
+        if (this.store.get(accepted.id)?.sharedImported) this.store.update(accepted.id, { sourceId, requestHash: accepted.requestHash ?? requestHash });
+        await this.refresh().catch(error => this.failed(error));
+        return accepted;
+      }
+      if (message.scheduleHours && (hasLegacyCheck ? found.unidentifiedLegacy : legacyIds.length) && !this.store.findDraftSchedule(message)) {
+        throw new Error('An older schedule in this conversation has no draft ID. Check Scheduled messages or conversation history before creating a separate schedule. Your draft was kept.');
+      }
+    }
+    const task = this.store.enqueue(message, hours, this.bridge.now(), key);
+    if (task.sharedConflict) throw new Error(task.sharedConflict);
     // Once saved locally, delivery belongs to the outbox even if SSH drops before acknowledgement.
-    try { await this.migrate(); await this.refresh(); }
-    catch (error) { this.failed(error); }
-    this.changed(); return task;
+    let saved;
+    try { saved = await this.migrate(task.id); await this.refresh(); }
+    catch (error) {
+      if (this.store.get(task.id)?.sharedConflict) throw error;
+      this.failed(error);
+    }
+    this.changed(); return saved ?? { ...task, id: this.acceptedId(task.id) };
   }
   async mutation(method, params) {
     await this.online();
-    const task = await this.bridge.call(method, params);
+    const task = await this.bridge.call(method, method === 'dismiss' ? params : { ...params, id: this.acceptedId(params.id) });
     await this.refresh(); return task;
   }
   async runNow(id, machine) {
     const key = this.key, local = this.store.tasks.find(task => task.id === id);
+    if (local?.sharedConflict) throw new Error(local.sharedConflict);
     if (local?.sharedTo && local.sharedTo !== key) throw new Error('Connect to this message’s schedule server first.');
     await this.online();
     if (local?.sharedTo && !local.sharedImported) await this.migrate(id);
     if (this.key !== key || this.machine() !== machine) throw new Error('Schedule connection changed. Try again.');
+    id = this.acceptedId(id);
     await this.bridge.call('run-now', { id, machine });
     this.retry.delete(id);
     await this.refresh().catch(error => this.failed(error));
@@ -356,13 +419,14 @@ class SharedSchedules {
     this.running = true;
     const session = this.connection.session, machine = this.machine();
     const current = () => this.enabled && this.connection.ready && this.connection.session === session && this.machine() === machine && this.available();
-    let refreshNeeded = false;
     try {
       await this.online(); await this.migrate();
       await this.flushReceipts(current());
-      await this.refresh();
-      for (const task of this.tasks().filter(task => task.machine === machine && task.status === 'pending' && Date.parse(task.runAt) <= this.bridge.now())) {
+      const due = current() ? (await this.list({ due: true, machine })).tasks : [];
+      due.sort((a, b) => Date.parse(a.runAt) - Date.parse(b.runAt) || (a.id > b.id) - (a.id < b.id));
+      for (const task of due) {
         if (!current()) break;
+        if (task.machine !== machine || task.status !== 'pending' || Date.parse(task.runAt) > this.bridge.now()) continue;
         if (this.blocked(task.threadId) || (this.retry.get(task.id) || 0) > Date.now()) continue;
         this.dispatching.add(task.threadId);
         let claim, begun = false, historyReservation;
@@ -371,7 +435,6 @@ class SharedSchedules {
           if (!local) continue;
           const before = await this.connection.call('thread/read', { threadId: task.threadId, includeTurns: false }, 5000);
           if (!current() || !this.matches(local, before.thread, true) || before.thread.status?.type === 'active') continue;
-          refreshNeeded = true;
           claim = await this.bridge.call('claim', { id: task.id });
           if (!claim) continue;
           this.locks.set(claim.token, { ...claim, threadId: task.threadId, kind: 'delivery' });
@@ -408,7 +471,7 @@ class SharedSchedules {
           this.dispatching.delete(task.threadId);
         }
       }
-      if (refreshNeeded) await this.refresh();
+      await this.refresh();
     } catch (error) { this.failed(error); }
     finally { this.running = false; }
   }

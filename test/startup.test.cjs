@@ -547,14 +547,16 @@ test('recovery IPC forwards exact Stop identity and operation type, cancels only
   f.conversations.status = () => ({ ownership: [] });
   f.adapters.get('codex').call = async (method, params) => { calls.push({ method, params }); return method === 'turn/interrupt' ? {} : { turn: { id: 'accepted-turn', status: 'completed' } }; };
   for (const method of ['turn/start', 'review/start', 'thread/compact/start']) await f.request('rpc', method, { threadId: 'owned-chat', ...(method === 'review/start' ? { delivery: 'inline' } : {}) }, { repairReasoning: true });
-  assert.deepEqual(calls.filter(call => call.method === 'begin').map(call => structuredClone(call.args)), [['owned-chat', 'turn/start', { repairReasoning: true }], ['owned-chat', 'review/start', { repairReasoning: false, delivery: 'inline' }], ['owned-chat', 'thread/compact/start', { repairReasoning: false }]]);
+  assert.deepEqual(calls.filter(call => call.method === 'begin').map(call => structuredClone(call.args)), [['owned-chat', 'turn/start', { repairReasoning: true, allowOffline: true }], ['owned-chat', 'review/start', { repairReasoning: false, delivery: 'inline' }], ['owned-chat', 'thread/compact/start', { repairReasoning: false }]]);
   await f.request('rpc', 'review/start', { threadId: 'owned-chat', delivery: 'detached' });
   assert.deepEqual(structuredClone(calls.filter(call => call.method === 'begin').at(-1).args), ['owned-chat', 'review/start', { repairReasoning: false, delivery: 'detached' }]);
   await f.request('rpc', 'turn/start', { threadId: 'owned-chat' });
   await f.request('rpc', 'turn/start', { threadId: 'owned-chat' }, { repairReasoning: false });
-  assert.deepEqual(calls.filter(call => call.method === 'begin').slice(-2).map(call => structuredClone(call.args)), [['owned-chat', 'turn/start', { repairReasoning: false }], ['owned-chat', 'turn/start', { repairReasoning: false }]]);
+  assert.deepEqual(calls.filter(call => call.method === 'begin').slice(-2).map(call => structuredClone(call.args)), [['owned-chat', 'turn/start', { repairReasoning: false, allowOffline: true }], ['owned-chat', 'turn/start', { repairReasoning: false, allowOffline: true }]]);
   await f.request('rpc', 'turn/interrupt', { threadId: 'owned-chat', turnId: 'exact-current-turn' });
   assert.deepEqual(calls.find(call => call.method === 'verify').args, ['owned-chat', true, 'exact-current-turn']);
+  await f.request('rpc', 'turn/steer', { threadId: 'owned-chat', expectedTurnId: 'exact-current-turn' });
+  assert.deepEqual(structuredClone(calls.filter(call => call.method === 'verify').at(-1).args), ['owned-chat', false, undefined, { allowOffline: true }]);
   const beforeCancel = calls.length;
   await f.request('cancel-conversation-request', 'owned-chat');
   assert.deepEqual(calls.slice(beforeCancel), [{ method: 'cancel', id: 'owned-chat' }]);

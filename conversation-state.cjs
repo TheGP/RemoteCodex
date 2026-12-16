@@ -257,6 +257,10 @@ class ConversationState {
       if (pending() || (this.sync.state.entries[entry.key]?.revision || 0) > entry.revision) return;
       const patch = { text: value.text, images };
       for (const field of ['hours', 'model', 'effort', 'mode', 'access', 'runAt']) if (value[field] !== undefined) patch[field] = value[field];
+      if (target.kind === 'composer') {
+        patch.explicitDefault = value.explicitDefault === true;
+        patch.inheritEffort = value.inheritEffort === true;
+      }
       this.drafts.save(target, patch); this.draftRevision++;
     }
   }

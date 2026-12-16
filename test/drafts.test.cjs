@@ -61,11 +61,13 @@ test('drafts stay separate across chats, machines, projects, folders and editor 
 
 test('moving a new-chat draft preserves its contents and images before removing its old copy', t => {
   const store = fixture(t); const fresh = { ...target, threadId: null };
-  store.save(fresh, { text: 'Not accepted yet', images: [image], hours: 24, model: '', effort: '', mode: 'default', access: 'workspace-write' });
+  store.save(fresh, { text: 'Not accepted yet', images: [image], hours: 24, model: '', effort: '', explicitDefault: true, mode: 'default', access: 'workspace-write' });
+  assert.equal(new DraftStore(store.directory).read(fresh).explicitDefault, true);
   store.move(fresh, target);
   assert.equal(store.read(fresh), null); assert.equal(store.read(target).text, 'Not accepted yet');
   assert.equal(new DraftStore(store.directory).last(target.machine).target.threadId, target.threadId);
   assert.equal(store.read(target).images[0].url, image.url);
+  assert.equal(store.read(target).explicitDefault, true);
   store.save(target, { text: '', images: [] });
   assert.equal(store.read(target), null); assert.equal(fs.existsSync(store.folder(target)), false);
   assert.equal(store.last(target.machine), null);
@@ -136,6 +138,112 @@ test('editor Cancel uses the same stale baseline check before clearing a newer s
   assert.equal(event.returnValue.error, undefined); assert.equal(store.read(editor), null); assert.equal(captured.at(-1), true);
 });
 
+test('draft baselines treat absent reasoning flags like false and catch changes', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), captures = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, (_target, stale) => captures.push(stale));
+  for (const field of ['explicitDefault', 'inheritEffort']) {
+    for (const [visible, synced, stale] of [[null, false, false], [false, null, false], [null, true, true], [true, false, true]]) {
+      store.clear(target);
+      store.save(target, { text: 'Same synced draft', ...(synced === null ? {} : { [field]: synced }) });
+      const event = {};
+      ipc.emit('save-draft', event, target, { text: 'Local typing' }, { text: 'Same synced draft', [field]: visible });
+      assert.equal(event.returnValue.value, true);
+      assert.equal(captures.at(-1), stale, `Visible ${field} ${visible}, synced ${synced}`);
+    }
+  }
+});
+
+
+test('consuming a sent draft is conditional on its text, settings and attachments', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), changed = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, (...args) => changed.push(args));
+  const save = {};
+  ipc.emit('save-draft', save, target, { text: 'Sent text', images: [image], effort: 'high', inheritEffort: true });
+  const sent = save.returnValue.revision;
+  assert.match(sent, /^[a-f0-9]{64}$/);
+  assert.equal(store.read(target).revision, sent);
+
+  store.save(target, { effort: 'low' });
+  assert.equal(store.read(target).revision, sent);
+  const replacement = { ...image, url: 'data:image/png;base64,bmV3' };
+  store.save(target, { images: [replacement] });
+  const rejected = {};
+  ipc.emit('consume-draft', rejected, target, sent);
+  assert.equal(rejected.returnValue.value, false);
+  assert.equal(store.read(target).images[0].url, replacement.url);
+  assert.equal(changed.length, 1);
+
+  const consumed = {};
+  ipc.emit('consume-draft', consumed, target, store.read(target).revision);
+  assert.equal(consumed.returnValue.value, true);
+  assert.equal(store.read(target), null);
+  assert.equal(changed.length, 2);
+});
+
+test('moving a composer draft checks its revision and preserves existing destination drafts', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), changed = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, target => changed.push(target));
+  const source = { ...target, threadId: null };
+  const move = revision => {
+    const event = {};
+    ipc.emit('move-draft', event, source, target, revision);
+    return event.returnValue.value;
+  };
+  store.save(source, { text: 'Original draft', images: [image] });
+  const sentRevision = store.read(source).revision;
+  store.save(source, { text: 'Newer synced draft' });
+  const asset = path.join(store.folder(source), store.metadata(source).images[0].file);
+  const bytes = fs.readFileSync(asset);
+  fs.unlinkSync(asset);
+  const revision = {};
+  ipc.emit('draft-revision', revision, source);
+  assert.match(revision.returnValue.value, /^[a-f0-9]{64}$/);
+  assert.notEqual(revision.returnValue.value, sentRevision);
+  assert.equal(move(sentRevision), null);
+  fs.writeFileSync(asset, bytes);
+  assert.equal(store.read(source).text, 'Newer synced draft');
+  assert.equal(store.read(target), null);
+
+  const newerRevision = store.read(source).revision;
+  store.save(target, { text: 'Destination draft' });
+  assert.equal(move(newerRevision), null);
+  assert.equal(store.read(source).text, 'Newer synced draft');
+  assert.equal(store.read(target).text, 'Destination draft');
+  assert.deepEqual(changed, []);
+
+  store.clear(target);
+  assert.equal(move(newerRevision), store.read(target).revision);
+  assert.equal(store.read(target).images[0].url, image.url);
+  assert.equal(store.read(source), null);
+  assert.deepEqual(changed, [target, source]);
+});
+
+test('a first-send recovery draft can only be saved into an empty composer', t => {
+  const { EventEmitter } = require('node:events');
+  const { registerDraftIpc } = require('../drafts.cjs');
+  const store = fixture(t), ipc = new EventEmitter(), changed = [];
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, store, () => {}, () => {}, target => changed.push(target));
+  const recover = {};
+  ipc.emit('save-draft-if-empty', recover, target, { text: '  First send\n', images: [image], hours: 6 });
+  assert.equal(recover.returnValue.value, store.read(target).revision);
+  assert.equal(store.read(target).images[0].url, image.url);
+  assert.equal(store.read(target).hours, 6);
+  const skipped = {};
+  ipc.emit('save-draft-if-empty', skipped, target, { text: 'Another prompt' });
+  assert.equal(skipped.returnValue.value, null);
+  assert.equal(store.read(target).text, '  First send\n');
+  assert.deepEqual(changed, [target]);
+});
 
 test('a forced save supersedes an in-flight autosave in either IPC delivery order', t => {
   const { EventEmitter } = require('node:events');

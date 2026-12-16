@@ -70,7 +70,7 @@ test('eight unchanged polls use eight fetches with no cache writes or UI notific
   a.shared.save = () => { writes++; save(); }; a.shared.changed = () => notices++;
   a.bridge.calls.length = 0;
   for (let index = 0; index < 8; index++) { f.clock.value += 15000; await a.shared.tick(); }
-  assert.equal(a.bridge.calls.filter(call => call.method === 'list').length, 8);
+  assert.equal(a.bridge.calls.filter(call => call.method === 'list' && !call.params.due).length, 8);
   assert.equal(writes, 0); assert.equal(notices, 0);
   f.seed('new-task'); await a.shared.tick();
   assert.equal(writes, 1); assert.equal(notices, 1);
@@ -172,6 +172,230 @@ test('migrating a pending upload publishes its shared row even when the followin
   await a.shared.tick();
   assert.equal(notices, 1); assert.equal(a.shared.summaries()[0].shared, true);
   assert.equal(a.store.get(task.id).sharedImported, true);
+});
+
+test('retrying a local schedule after enabling sharing reuses its imported task', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  const draft = { ...message(), draftId: 'recovered-local-draft' };
+  const original = a.store.enqueue(draft, 2, initialTime);
+  await a.shared.configure(options);
+  await a.shared.migrate();
+  assert.equal(a.store.get(original.id).message, null);
+  assert.equal((await a.shared.create(draft, 2)).id, original.id);
+  await assert.rejects(a.shared.create({ ...draft, text: 'Edited', input: [{ type: 'text', text: 'Edited' }] }, 2), /already exists for this draft/);
+  assert.deepEqual(f.request('list').map(task => [task.id, task.prompt]), [[original.id, draft.text]]);
+});
+
+for (const state of ['pending', 'sent', 'retired']) test(`a pre-upgrade imported schedule is recovered by its server-side draft ID when ${state}`, async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'pre-upgrade-draft' };
+  const original = new ScheduleStore().enqueue(draft, 2, initialTime);
+  delete original.sourceId;
+  delete original.requestHash;
+  f.database.put(original, initialTime);
+  a.store.save([{ ...original, sharedTo: a.shared.key, sharedImported: true, message: null }]);
+  if (state !== 'pending') {
+    f.clock.value = Date.parse(original.runAt);
+    const { token } = f.request('claim', { id: original.id }, 'runner');
+    const receipt = { id: original.id, token, turnId: 'first-delivery' };
+    f.request('begin', receipt, 'runner');
+    f.request('finish', { ...receipt, status: 'sent' }, 'runner');
+    f.request('complete', receipt, 'runner');
+    if (state === 'retired') f.clock.value += 8 * 86400000;
+  }
+  await assert.rejects(a.shared.create({ ...draft, input: [{ type: 'text', text: 'Changed text' }] }, 2), /already exists for this draft/);
+  const replay = await a.shared.create(draft, 2);
+  assert.equal(replay.id, original.id);
+  assert.equal(Boolean(replay.retired), state === 'retired');
+  assert.equal((await a.shared.create(draft, 2)).id, original.id);
+  assert.equal(a.store.list().length, 1);
+  assert.deepEqual(f.request('list').map(task => task.id), state === 'retired' ? [] : [original.id]);
+  assert.ok(a.store.get(original.id).sourceId);
+  assert.equal(a.bridge.calls.filter(call => call.method === 'import').length, 0);
+});
+
+test('a retry stays available when older shared storage already discarded its draft identity', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'unknown-pre-upgrade-draft', scheduleHours: 2 };
+  const original = new ScheduleStore().enqueue(draft, 2, initialTime);
+  delete original.sourceId;
+  delete original.requestHash;
+  const cleared = { ...original, status: 'sent', message: null };
+  f.database.put(cleared, initialTime);
+  a.store.save([{ ...cleared, sharedTo: a.shared.key, sharedImported: true }]);
+  await assert.rejects(a.shared.create(draft, 2), /Your draft was kept/);
+  assert.deepEqual(f.request('list').map(task => [task.id, task.status]), [[original.id, 'sent']]);
+  assert.equal(a.store.list().length, 1);
+  assert.equal(a.bridge.calls.filter(call => call.method === 'import').length, 0);
+});
+
+test('an identifiable older schedule does not block a different desktop draft retry', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  await a.shared.configure(options);
+  const oldDraft = { ...message(), draftId: 'older-draft' };
+  const { sourceId, requestHash, ...original } = new ScheduleStore().enqueue(oldDraft, 2, initialTime);
+  f.database.put(original, initialTime);
+  a.store.save([{ ...original, sharedTo: a.shared.key, sharedImported: true, message: null }]);
+
+  const retry = { ...message(), draftId: 'another-draft', scheduleHours: 2 };
+  const accepted = await a.shared.create(retry, retry.scheduleHours);
+  assert.notEqual(accepted.id, original.id);
+  assert.equal((await a.shared.create(retry, retry.scheduleHours)).id, accepted.id);
+  assert.deepEqual(f.request('list').map(task => task.id).sort(), [original.id, accepted.id].sort());
+  assert.equal(a.bridge.calls.filter(call => call.method === 'import').length, 1);
+});
+
+test('desktop reconciles a schedule accepted between draft lookup and import', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'racing-draft', scheduleHours: 1 };
+  a.bridge.after = method => {
+    if (method === 'find-draft-schedule') f.request('create', { id: 'companion-task', message: draft, hours: 1 });
+  };
+  assert.equal((await a.shared.create(draft, 1)).id, 'companion-task');
+  const [outbox] = a.store.list();
+  assert.equal(outbox.sharedImported, true);
+  assert.equal(outbox.message, null);
+  assert.deepEqual(a.shared.summaries().map(task => task.id), ['companion-task']);
+  a.bridge.after = null;
+  await a.shared.runNow(outbox.id, machine);
+  assert.equal(f.request('list')[0].runAt, new Date(initialTime).toISOString());
+  assert.equal((await a.shared.create({ ...draft, scheduleHours: undefined }, 1)).id, 'companion-task');
+  assert.equal(f.request('list').length, 1);
+});
+
+test('a legacy import acknowledges a duplicate while unrelated due messages still run', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'legacy-retry' };
+  f.request('create', { id: 'accepted', message: draft, hours: 1 });
+  const outbox = a.store.enqueue(draft, 1, initialTime, a.shared.key);
+  const call = a.bridge.call.bind(a.bridge);
+  a.bridge.call = (method, params) => method === 'import' ? f.database.put(params.task, f.clock.value) : call(method, params);
+  f.seed('other-due', 'other-chat');
+  f.clock.value += 3600000;
+  await a.shared.tick();
+  assert.equal(a.store.get(outbox.id).sharedImported, true);
+  assert.equal(f.database.get(outbox.id).status, 'duplicate');
+  assert.equal(f.database.get('other-due').status, 'sent');
+});
+
+test('dismissing a parked outbox after import recovery leaves the original unconfirmed delivery alone', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'parked-retry' };
+  const original = f.request('create', { id: 'accepted', message: draft, hours: 1 });
+  const outbox = a.store.enqueue(draft, 1, initialTime, a.shared.key);
+  f.database.put(outbox, initialTime);
+  await a.shared.migrate();
+  assert.equal(a.store.get(outbox.id).sharedId, original.id);
+  f.clock.value = Date.parse(original.runAt);
+  const { token } = f.request('claim', { id: original.id });
+  f.request('begin', { id: original.id, token });
+  f.request('finish', { id: original.id, token, status: 'unconfirmed' });
+  await a.shared.mutation('dismiss', { id: outbox.id });
+  assert.equal(f.database.get(outbox.id).dismissed, true);
+  assert.equal(f.database.get(original.id).status, 'unconfirmed');
+});
+
+test('a full page of older duplicates cannot hide due schedules or unresolved deliveries', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const task = f.seed('due', 'ready-chat');
+  const uncertain = f.seed('uncertain', 'blocked-chat');
+  const active = f.seed('active', 'active-chat');
+  f.clock.value = Date.parse(task.runAt);
+  for (const [delivery, status] of [[uncertain, 'unconfirmed'], [active, 'sent']]) {
+    const { token } = f.request('claim', { id: delivery.id });
+    f.request('begin', { id: delivery.id, token });
+    f.request('finish', { id: delivery.id, token, status, turnId: 'active-turn' });
+  }
+  f.clock.value += leaseMs + 1;
+  const parked = { ...task, status: 'duplicate', runAt: new Date(initialTime).toISOString() };
+  f.database.db.exec('BEGIN');
+  for (let i = 0; i < 2000; i++) f.database.put({ ...parked, id: 'parked-' + i }, initialTime);
+  f.database.db.exec('COMMIT');
+  await a.shared.tick();
+  assert.equal(f.database.get(task.id).status, 'sent');
+  assert.equal(sends(a).length, 1);
+  assert.equal(a.shared.summaries().find(task => task.id === uncertain.id)?.status, 'unconfirmed');
+  assert.equal(a.shared.summaries().find(task => task.id === active.id)?.needsReview, true);
+  await a.shared.mutation('dismiss', { id: uncertain.id });
+  assert.equal(f.database.get(uncertain.id).dismissed, true);
+});
+
+test('pending work runs before fetching a paged backlog of long unconfirmed messages', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const task = f.seed('due', 'ready-chat');
+  const prompt = 'Long message '.repeat(3000);
+  f.database.db.exec('BEGIN');
+  for (let i = 0; i < 501; i++) {
+    f.database.put({ ...task, id: 'unconfirmed-' + i, threadId: 'chat-' + i, status: 'unconfirmed', prompt }, initialTime);
+  }
+  f.database.db.exec('COMMIT');
+  f.clock.value = Date.parse(task.runAt);
+  a.bridge.before = (method, params) => {
+    if (method === 'list' && !params.due) throw new Error('Schedule display temporarily unavailable');
+  };
+  await a.shared.tick();
+  assert.equal(f.database.get(task.id).status, 'sent');
+  assert.match(a.shared.settings().error, /display temporarily unavailable/);
+  a.bridge.before = null;
+  await a.shared.refresh();
+  assert.equal(a.shared.summaries().filter(task => task.status === 'unconfirmed').length, 501);
+  assert.ok(a.shared.summaries().find(task => task.id === 'unconfirmed-500').prompt.length < prompt.length);
+  assert.equal(f.database.get('unconfirmed-500').prompt, prompt);
+  const displayResponses = [];
+  a.bridge.after = (method, params, result) => {
+    if (method === 'list' && !params.due) displayResponses.push(result);
+  };
+  await a.shared.tick();
+  assert.deepEqual(displayResponses, [{ unchanged: true, revision: a.shared.listRevision }]);
+  await a.shared.mutation('dismiss', { id: 'unconfirmed-500' });
+  assert.equal(f.database.get('unconfirmed-500').dismissed, true);
+});
+
+test('an older paged refresh cannot overwrite the cache after a newer cancellation', async t => {
+  const f = fixture(t), a = f.client('computer-a');
+  const scheduled = f.seed('first', 'ready-chat');
+  f.database.db.exec('BEGIN');
+  for (let i = 0; i < 500; i++) f.database.put({ ...scheduled, id: 'parked-' + i, status: 'duplicate' }, initialTime);
+  f.database.db.exec('COMMIT');
+  await a.shared.configure(options);
+  f.seed('another', 'other-chat');
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  a.bridge.after = async (method, params) => {
+    if (method === 'list' && params.after) {
+      a.bridge.after = null;
+      paused.resolve();
+      await resume.promise;
+    }
+  };
+  const older = a.shared.refresh();
+  try {
+    await paused.promise;
+    await a.shared.mutation('cancel', { id: scheduled.id });
+  } finally {
+    resume.resolve();
+    await older;
+  }
+  assert.equal(a.shared.tasks().find(task => task.id === scheduled.id).status, 'cancelled');
+  const saved = JSON.parse(fs.readFileSync(a.file, 'utf8'));
+  assert.equal(saved.tasks.find(task => task.id === scheduled.id).status, 'cancelled');
+});
+
+test('an upload conflict preserves the edited outbox and allows later schedules to sync', async t => {
+  const f = fixture(t), a = f.client('computer-a'); await a.shared.configure(options);
+  const draft = { ...message(), draftId: 'competing-edits' };
+  f.request('create', { id: 'already-scheduled', message: draft, hours: 1 });
+  const edited = { ...draft, text: 'Changed text', input: [{ type: 'text', text: 'Changed text' }] };
+  await assert.rejects(a.shared.create(edited, 1), /already exists for this draft/);
+  const [outbox] = a.store.list();
+  assert.deepEqual(outbox.message, edited);
+  assert.equal(a.shared.owns(outbox.id), false);
+  await assert.rejects(a.shared.runNow(outbox.id, machine), /already exists for this draft/);
+  const later = a.store.enqueue({ ...message(), draftId: 'unrelated-draft' }, 1, initialTime, a.shared.key);
+  await a.shared.tick();
+  assert.deepEqual(new Set(f.request('list').map(task => task.id)), new Set(['already-scheduled', later.id]));
+  assert.ok(a.store.get(outbox.id).sharedConflict);
 });
 
 test('settings expose the folder and storage info, and a folder change cannot orphan pending shared work', async t => {

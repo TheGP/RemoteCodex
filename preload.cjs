@@ -4,6 +4,10 @@ function draftResult(result) {
   return result.value;
 }
 function draftRequest(operation, ...args) { return draftResult(ipcRenderer.sendSync(operation, ...args)); }
+function savedDraftRevision(result) {
+  draftResult(result);
+  return result.revision ?? null;
+}
 contextBridge.exposeInMainWorld('agent', {
   settings: () => ipcRenderer.invoke('settings'),
   providers: () => ipcRenderer.invoke('providers'),
@@ -20,11 +24,14 @@ contextBridge.exposeInMainWorld('agent', {
   queues: () => ipcRenderer.invoke('queues'),
   saveQueue: queue => ipcRenderer.invoke('save-queue', queue),
   draft: target => draftRequest('read-draft', target),
+  draftRevision: target => draftRequest('draft-revision', target),
   draftIndicators: (machine, ids) => ipcRenderer.invoke('draft-indicators', machine, ids),
-  autosaveDraft: (target, patch, expected, writeId) => ipcRenderer.invoke('autosave-draft', target, patch, expected, writeId).then(draftResult),
-  saveDraft: (target, patch, expected, writeId) => draftRequest('save-draft', target, patch, expected, writeId),
+  autosaveDraft: (target, patch, expected, writeId) => ipcRenderer.invoke('autosave-draft', target, patch, expected, writeId).then(savedDraftRevision),
+  saveDraft: (target, patch, expected, writeId) => savedDraftRevision(ipcRenderer.sendSync('save-draft', target, patch, expected, writeId)),
+  consumeDraft: (target, revision) => draftRequest('consume-draft', target, revision),
   clearDraft: (target, expected, writeId) => draftRequest('clear-draft', target, undefined, expected, writeId),
-  moveDraft: (source, target) => draftRequest('move-draft', source, target),
+  moveDraft: (source, target, revision) => draftRequest('move-draft', source, target, revision),
+  saveDraftIfEmpty: (target, patch) => draftRequest('save-draft-if-empty', target, patch),
   lastDraft: machine => draftRequest('last-draft', machine),
   editDrafts: threadId => ipcRenderer.invoke('edit-drafts', threadId),
   scheduledTasks: () => ipcRenderer.invoke('scheduled-tasks'),

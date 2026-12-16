@@ -1,11 +1,43 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { randomUUID, randomBytes, timingSafeEqual } = require('node:crypto');
+const { createHash, randomUUID, randomBytes, timingSafeEqual } = require('node:crypto');
 const { validateQueue } = require('./queues.cjs');
 
 const statuses = new Set(['pending', 'sending', 'sent', 'cancelled', 'unconfirmed']);
 const protocols = new Set(['2025-03-26', '2025-06-18', '2025-11-25']);
+const scheduleDraftConflict = 'SCHEDULE_DRAFT_CONFLICT';
+
+const scheduleRequestHash = message => createHash('sha256').update(JSON.stringify([message.input, message.turnSettings])).digest('hex');
+function scheduleDraftSource(message) {
+  const draftId = message?.draftId;
+  return typeof draftId === 'string' && draftId.length > 0 && draftId.length <= 200
+    ? `draft:${JSON.stringify([message.machine, draftId])}` : null;
+}
+function retainScheduleIdentity(task, message = task.message) {
+  if (!message) return task;
+  const sourceId = scheduleDraftSource(message);
+  if (sourceId) task.sourceId ??= sourceId;
+  task.requestHash ??= scheduleRequestHash(message);
+  return task;
+}
+function validateScheduledMessage(message, hours) {
+  if (!Number.isInteger(hours) || !(hours >= 1 && hours <= 24 || [48, 72, 96, 120, 144, 168].includes(hours))) throw new Error('Choose a delay from one hour to seven days.');
+  validateQueue({ key: message?.machine + ':' + message?.thread?.id, machine: message?.machine, thread: message?.thread, messages: [message] });
+  if (!message.input.length || message.review || !['default', 'plan'].includes(message.mode) || !message.turnSettings || message.turnSettings.threadId !== message.thread.id) throw new Error('Invalid scheduled message.');
+}
+function checkScheduleRetry(task, message, requestHash = scheduleRequestHash(message)) {
+  if (task.requestHash === requestHash || task.message && scheduleRequestHash(task.message) === requestHash) return requestHash;
+  let reason = 'A schedule already exists for this draft. Check Scheduled messages or conversation history.';
+  if (!task.requestHash && !task.message && task.sourceId?.startsWith('draft:') && ['sent', 'cancelled'].includes(task.status)) {
+    const status = task.dismissed ? 'dismissed after an uncertain delivery' : task.status;
+    reason = `The original schedule was ${status}. An older version removed its message content, so the retry could not be verified.`;
+  } else {
+    const text = message.input.length === 1 && message.input[0]?.type === 'text' && message.input[0].text;
+    if (!task.requestHash && !task.message && typeof text === 'string' && task.prompt === text.trim()) return requestHash;
+  }
+  throw Object.assign(new Error(`${reason} Your current changes were kept.`), { code: scheduleDraftConflict });
+}
 
 class ScheduleStore {
   constructor(file) {
@@ -42,6 +74,14 @@ class ScheduleStore {
   get(id) { return structuredClone(this.tasks.find(task => task.id === id)); }
   summaries() { return this.tasks.map(({ message, ...task }) => structuredClone(task)); }
 
+  findDraftSchedule(message, sourceId = scheduleDraftSource(message)) {
+    return sourceId && this.tasks.find(task => {
+      if (task.threadId !== message.thread.id || task.machine !== message.machine) return false;
+      return task.sourceId === sourceId || task.message?.draftId === message.draftId ||
+        [null, task.sharedTo ?? null].some(server => task.sourceId === `draft:${JSON.stringify([message.machine, server, message.draftId])}`);
+    });
+  }
+
   edit(id, patch, now = Date.now()) {
     const task = this.tasks.find(task => task.id === id);
     if (!task || task.status !== 'pending') throw new Error('This scheduled message is no longer pending.');
@@ -61,25 +101,32 @@ class ScheduleStore {
     if (args.run_at !== undefined && (typeof args.run_at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(args.run_at))) throw new Error('run_at must be an ISO timestamp with a timezone.');
     const due = args.run_at === undefined ? now + args.delay_seconds * 1000 : Date.parse(args.run_at);
     if (!Number.isFinite(due) || due <= now || due > now + 366 * 86400000) throw new Error('Schedule a future time within one year.');
-    const existing = sourceId && this.tasks.find(task => task.threadId === thread.id && task.sourceId === sourceId);
-    if (existing) return structuredClone(existing);
+    const requestHash = message && scheduleRequestHash(message);
+    const existing = sourceId && (message ? this.findDraftSchedule(message, sourceId)
+      : this.tasks.find(task => task.threadId === thread.id && task.sourceId === sourceId));
+    if (existing) {
+      if (!message) return structuredClone(existing);
+      checkScheduleRetry(existing, message, requestHash);
+      if (existing.sourceId === sourceId && existing.requestHash) return structuredClone(existing);
+      return this.update(existing.id, { sourceId, requestHash: existing.requestHash || requestHash });
+    }
     if (this.tasks.filter(task => task.status === 'pending').length >= 1000) throw new Error('Cancel pending tasks before scheduling more.');
-    const task = { id: randomUUID(), threadId: thread.id, cwd: thread.cwd, title: thread.name || thread.preview || 'Conversation', prompt: args.prompt.trim(), runAt: new Date(due).toISOString(), createdAt: new Date(now).toISOString(), status: 'pending', machine: message?.machine || 'access:local', ...(message ? { message: structuredClone(message) } : {}), ...(sourceId ? { sourceId } : {}), ...(sharedTo ? { sharedTo } : {}) };
+    const task = { id: randomUUID(), threadId: thread.id, cwd: thread.cwd, title: thread.name || thread.preview || 'Conversation', prompt: args.prompt.trim(), runAt: new Date(due).toISOString(), createdAt: new Date(now).toISOString(), status: 'pending', machine: message?.machine || 'access:local', ...(message ? { message: structuredClone(message), requestHash } : {}), ...(sourceId ? { sourceId } : {}), ...(sharedTo ? { sharedTo } : {}) };
     this.save([...this.tasks, task]);
     return structuredClone(task);
   }
 
   enqueue(message, hours, now = Date.now(), sharedTo = null) {
-    if (!Number.isInteger(hours) || !(hours >= 1 && hours <= 24 || [48, 72, 96, 120, 144, 168].includes(hours))) throw new Error('Choose a delay from one hour to seven days.');
-    validateQueue({ key: message?.machine + ':' + message?.thread?.id, machine: message?.machine, thread: message?.thread, messages: [message] });
-    if (!message.input.length || message.review || !['default', 'plan'].includes(message.mode) || !message.turnSettings || message.turnSettings.threadId !== message.thread.id) throw new Error('Invalid scheduled message.');
-    return this.add(message.thread, { prompt: message.text || `${message.images.length} image(s)`, delay_seconds: hours * 3600 }, null, now, message, sharedTo);
+    validateScheduledMessage(message, hours);
+    const sourceId = scheduleDraftSource(message);
+    return this.add(message.thread, { prompt: message.text || `${message.images.length} image(s)`, delay_seconds: hours * 3600 }, sourceId, now, message, sharedTo);
   }
 
   update(id, patch) {
     const task = this.tasks.find(task => task.id === id);
     if (!task) throw new Error('Scheduled task not found.');
     const updated = { ...task, ...patch };
+    if ('message' in patch) retainScheduleIdentity(updated, task.message);
     this.save(this.tasks.map(entry => entry.id === id ? updated : entry));
     return structuredClone(updated);
   }
@@ -198,4 +245,4 @@ async function createSchedulerMcp({ store, context, changed = () => {} }) {
   return { server, url: `http://127.0.0.1:${server.address().port}/mcp`, token };
 }
 
-module.exports = { ScheduleStore, Scheduler, createSchedulerMcp };
+module.exports = { ScheduleStore, Scheduler, createSchedulerMcp, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity, validateScheduledMessage };

@@ -169,9 +169,10 @@ test('shared mobile schedules are idempotent and delivered once by the server wi
   const hello = await phone.rpc('initialize', { protocol: 1 });
   assert.equal(hello.serverScheduling, true);
   assert.equal(hello.scheduleRunNow, true);
+  assert.equal(hello.scheduleDraftMatching, true);
   const id = randomUUID();
   const message = {
-    machine: hello.machine, thread: f.thread, text: 'Review the test', images: [],
+    draftId: id, machine: hello.machine, thread: f.thread, text: 'Review the test', images: [],
     input: [{ type: 'text', text: 'Review the test' }], mode: 'default', access: { sandbox: 'read-only', approvalPolicy: 'never' },
     turnSettings: { threadId: f.thread.id, cwd: f.thread.cwd, approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }
   };
@@ -179,7 +180,23 @@ test('shared mobile schedules are idempotent and delivered once by the server wi
   await assert.rejects(phone.rpc('scheduleCreate', { ...argumentsForCreate, hours: -1 }), error => error.requestNotSent === true);
   assert.equal((await phone.rpc('scheduleCreate', argumentsForCreate)).id, id);
   assert.equal((await phone.rpc('scheduleCreate', argumentsForCreate)).id, id);
-  assert.equal((await phone.rpc('schedules')).length, 1);
+  const retryId = randomUUID();
+  assert.equal((await phone.rpc('scheduleCreate', { ...argumentsForCreate, id: retryId })).id, id);
+  await assert.rejects(phone.rpc('scheduleCreate', {
+    ...argumentsForCreate, id: retryId,
+    message: { ...message, text: 'Edited retry', input: [{ type: 'text', text: 'Edited retry' }] }
+  }), /already exists for this draft/);
+  const identity = { id, threadId: f.thread.id, draftId: id };
+  assert.deepEqual(await phone.rpc('scheduleIdentity', identity), { matches: true });
+  assert.deepEqual(await phone.rpc('scheduleIdentity', { ...identity, draftId: randomUUID() }), { matches: false });
+  assert.equal(await phone.rpc('scheduleIdentity', { ...identity, threadId: 'unrelated' }), null);
+  const schedules = await phone.rpc('schedules');
+  assert.equal(schedules.length, 1);
+  const page = await phone.rpc('schedules', { after: '' });
+  assert.deepEqual(page, { tasks: schedules, next: null, revision: page.revision });
+  assert.match(page.revision, /^[0-9a-f]{32}$/);
+  assert.deepEqual(await phone.rpc('schedules', { after: '', revision: page.revision }), { unchanged: true, revision: page.revision });
+  assert.deepEqual(await phone.rpc('schedules', { after: id }), { tasks: [], next: null, revision: page.revision });
   const token = await phone.rpc('editLock', { threadId: f.thread.id });
   const now = Date.now();
   const runAt = new Date(now + 3600000).toISOString();
@@ -227,11 +244,79 @@ function mobileBridge(sent, storage = new Map()) {
   const window = { remoteAndroid: bridge, remoteCodexMobile: true };
   require('node:vm').runInNewContext(fs.readFileSync(require.resolve('../android/web/android.js'), 'utf8'), {
     window, TextEncoder, crypto: require('node:crypto').webcrypto,
-    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     document: { body: { classList: { toggle() {} } } }, setTimeout, clearTimeout, addEventListener() {}
   });
   return { bridge, window };
 }
+
+test('Android retries a changed schedule snapshot and preserves the view if the retry also changes', async () => {
+  const sent = [];
+  const { bridge, window: { agent } } = mobileBridge(sent);
+  const reply = async (method, result) => {
+    await new Promise(resolve => setImmediate(resolve));
+    const call = sent.shift();
+    assert.equal(call?.method, method);
+    bridge.onmessage({ data: JSON.stringify({ id: call.id, result }) });
+    return call.params;
+  };
+  const settings = agent.settings();
+  await reply('app/settings', { configured: true });
+  await settings;
+  const connected = agent.connect();
+  await reply('app/connect', true);
+  await reply('initialize', { machine: 'access:fixture' });
+  await connected;
+
+  const first = agent.scheduledTasks();
+  await reply('schedules', { tasks: [{ id: 'first' }], next: 'first', revision: 'a' });
+  await reply('schedules', { tasks: [{ id: 'second' }], next: null, revision: 'b' });
+  assert.equal((await reply('schedules', { tasks: [{ id: 'first' }], next: 'first', revision: 'b' })).after, '');
+  await reply('schedules', { tasks: [{ id: 'second' }], next: null, revision: 'b' });
+  assert.deepEqual(Array.from(await first, task => task.id), ['first', 'second']);
+
+  const changing = agent.scheduledTasks();
+  for (const [before, after] of [['c', 'd'], ['d', 'e']]) {
+    await reply('schedules', { tasks: [{ id: 'first' }], next: 'first', revision: before });
+    await reply('schedules', { tasks: [{ id: 'second' }], next: null, revision: after });
+  }
+  assert.equal(await changing, null);
+  const unchanged = agent.scheduledTasks();
+  assert.equal((await reply('schedules', { unchanged: true, revision: 'b' })).revision, 'b');
+  assert.deepEqual(Array.from(await unchanged, task => task.id), ['first', 'second']);
+});
+
+test('Android drafts from before revision tracking can be consumed without deleting newer edits', () => {
+  const target = { machine: 'access:legacy', kind: 'composer', threadId: 'chat', cwd: '/' };
+  const key = 'android-draft:' + JSON.stringify([target.machine, target.kind, target.threadId, null]);
+  const legacyDraft = JSON.stringify({ target, draft: { text: 'Saved before the update', images: [] } });
+  const storage = new Map([[key, legacyDraft]]);
+  const { window: { agent } } = mobileBridge([], storage);
+  const saved = agent.draft(target);
+  assert.ok(saved.revision);
+  assert.equal(storage.get(key), legacyDraft);
+  assert.equal(mobileBridge([], storage).window.agent.lastDraft(target.machine).draft.revision, saved.revision);
+  assert.equal(agent.consumeDraft(target, saved.revision), true);
+  assert.equal(storage.has(key), false);
+
+  storage.set(key, legacyDraft);
+  const queuedRevision = agent.draft(target).revision;
+  const newerRevision = agent.saveDraft(target, { text: 'Newer draft' });
+  assert.equal(agent.consumeDraft(target, queuedRevision), false);
+  assert.equal(agent.draft(target).revision, newerRevision);
+  assert.equal(agent.draft(target).text, 'Newer draft');
+  const destination = { ...target, threadId: 'new-chat' };
+  assert.equal(agent.moveDraft(target, destination, queuedRevision), null);
+  assert.equal(agent.draft(destination), undefined);
+  const movedRevision = agent.moveDraft(target, destination, newerRevision);
+  assert.equal(agent.draft(target), undefined);
+  assert.equal(agent.draft(destination).text, 'Newer draft');
+  assert.equal(agent.consumeDraft(destination, movedRevision), true);
+  const recovery = agent.saveDraftIfEmpty(destination, { text: 'First send' });
+  assert.equal(recovery, agent.draft(destination).revision);
+  assert.equal(agent.saveDraftIfEmpty(destination, { text: 'Another prompt' }), null);
+  assert.equal(agent.draft(destination).text, 'First send');
+});
 
 test('Android preserves the companion startup failure across SSH channel closure', async () => {
   const sent = [], notices = [];
@@ -426,4 +511,104 @@ test('Android schedules retain compact retry IDs and skip oversized requests', {
   assert.equal(remaining.length, 100);
   assert.deepEqual(remaining.slice(0, 99), unresolved);
   assert.ok(remaining.every(entry => entry.id !== scheduled.params.id));
+});
+
+test('Android retry after acknowledgement and restart uses the queued draft identity', async () => {
+  const storage = new Map(), machine = 'access:schedule-review';
+  const thread = { id: 'queued-chat', cwd: '/work' };
+  const message = { draftId: randomUUID(), machine, thread, text: 'Original', input: [{ type: 'text', text: 'Original' }] };
+  const queue = { key: `${machine}:${thread.id}`, machine, thread, paused: true, messages: [message] };
+  async function connect(confirm = () => false, scheduleDraftMatching = true) {
+    const sent = [];
+    const { bridge, window } = mobileBridge(sent, storage);
+    window.confirm = confirm;
+    const { agent } = window;
+    const take = async method => {
+      for (let attempt = 0; !sent.length && attempt < 100; attempt++) await new Promise(resolve => setTimeout(resolve, 5));
+      const call = sent.shift();
+      assert.equal(call?.method, method);
+      return call;
+    };
+    const respond = (call, result) => bridge.onmessage({ data: JSON.stringify({ id: call.id, result }) });
+    const settings = agent.settings();
+    respond(await take('app/settings'), { configured: true });
+    await settings;
+    const connected = agent.connect();
+    respond(await take('app/connect'), true);
+    respond(await take('initialize'), { machine, scheduleDraftMatching });
+    await connected;
+    return { agent, take, respond };
+  }
+
+  for (const olderId of [null, randomUUID()]) {
+    const journal = 'android-schedule-requests';
+    const key = JSON.stringify([machine, thread.id, 2, message.input, null]);
+    if (olderId) storage.set(journal, JSON.stringify([{ key, id: olderId }]));
+    let approveSeparate = false;
+    const first = await connect(() => approveSeparate);
+    await first.agent.saveQueue(queue);
+    const editedLegacyDraft = { ...message, text: 'Edited before the first retry', input: [{ type: 'text', text: 'Edited before the first retry' }], scheduleHours: 2 };
+    const older = await connect(() => false, false);
+    await assert.rejects(older.agent.scheduleMessage(editedLegacyDraft, 2), /Update the Android companion/);
+    if (olderId) {
+      const updatedRetry = first.agent.scheduleMessage(editedLegacyDraft, 2);
+      const updatedRequest = await first.take('scheduleCreate');
+      assert.equal(updatedRequest.params.message.draftId, message.draftId);
+      first.respond(updatedRequest, { id: olderId, status: 'pending', message });
+      await assert.rejects(updatedRetry, /already exists for this draft/);
+      assert.equal(JSON.parse(storage.get(journal))[0].id, olderId);
+
+      const separate = { ...message, draftId: randomUUID() };
+      const uncertain = first.agent.scheduleMessage(separate, 2);
+      first.respond(await first.take('scheduleIdentity'), null);
+      await assert.rejects(uncertain, /Your draft was kept/);
+      assert.equal(JSON.parse(storage.get(journal))[0].id, olderId);
+
+      const distinct = first.agent.scheduleMessage(separate, 2);
+      first.respond(await first.take('scheduleIdentity'), { matches: false });
+      const created = await first.take('scheduleCreate');
+      assert.equal(created.params.id, separate.draftId);
+      first.respond(created, { id: separate.draftId, status: 'pending', message: separate });
+      await distinct;
+      assert.equal(JSON.parse(storage.get(journal))[0].id, olderId);
+
+      const approved = { ...separate, draftId: randomUUID() };
+      approveSeparate = true;
+      const confirmed = first.agent.scheduleMessage(approved, 2);
+      first.respond(await first.take('scheduleIdentity'), null);
+      const separateRequest = await first.take('scheduleCreate');
+      assert.equal(separateRequest.params.id, approved.draftId);
+      first.respond(separateRequest, { id: approved.draftId, status: 'pending', message: approved });
+      await confirmed;
+      assert.equal(JSON.parse(storage.get(journal))[0].id, olderId);
+    }
+    const original = first.agent.scheduleMessage(message, 2);
+    if (olderId) {
+      const lookup = await first.take('scheduleIdentity');
+      assert.equal(lookup.params.id, olderId);
+      first.respond(lookup, { matches: true });
+    }
+    const scheduled = await first.take('scheduleCreate');
+    assert.equal(scheduled.params.id, olderId ?? message.draftId);
+    const accepted = { id: scheduled.params.id, status: 'pending', message };
+    first.respond(scheduled, accepted);
+    await original;
+
+    const reopened = await connect();
+    const [restored] = await reopened.agent.queues();
+    const retry = reopened.agent.scheduleMessage(restored.messages[0], 2);
+    const request = await reopened.take('scheduleCreate');
+    assert.equal(request.params.id, scheduled.params.id);
+    reopened.respond(request, accepted);
+    await retry;
+
+    const edit = { ...message, text: 'Edited', input: [{ type: 'text', text: 'Edited' }] };
+    const editing = reopened.agent.scheduleMessage(edit, 2);
+    const edited = await reopened.take('scheduleCreate');
+    assert.equal(edited.params.id, scheduled.params.id);
+    reopened.respond(edited, accepted);
+    await assert.rejects(editing, /already exists for this draft/);
+    await reopened.agent.saveQueue({ ...queue, messages: [] });
+    assert.equal(JSON.parse(storage.get(journal) || '[]').length, 0);
+  }
 });

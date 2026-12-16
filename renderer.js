@@ -14,9 +14,12 @@ const safeMessageLink = new RegExp(codexThreadLink.source + '|' + /^(?:(?:https?
 const completionSound = { audio: null, lastAt: -Infinity };
 const messageDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 const schedules = { tasks: [], generation: 0, sendingNow: new Set() };
-const drafts = { target: null, snapshot: null, images: [], suspended: false, restoring: false, pending: new Map(), dirty: false, timer: null, autosave: null, indicators: null, syncedRevision: null };
+const drafts = { target: null, revision: null, snapshot: null, images: [], suspended: false, restoring: false, pending: new Map(), dirty: false, timer: null, autosave: null, indicators: null, syncedRevision: null };
 const composerAutosaveDelay = 3000;
 const editorDrafts = new Map();
+const composerSends = new Map();
+const composerSend = () => state.thread ? composerSends.get(queueKey(state.thread.id)) : state.sendOperation;
+const composerSending = () => state.sending || Boolean(composerSend());
 const threadErrors = new Map(), providerErrors = new Map();
 let visibleError;
 const timelineView = { following: true, reading: null };
@@ -30,13 +33,14 @@ const pinIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" str
 for (let hours = 1; hours < 24; hours++) $('send-time').add(new Option(`${hours} hour${hours === 1 ? '' : 's'}`, String(hours)));
 for (let days = 1; days <= 7; days++) $('send-time').add(new Option(`${days} day${days === 1 ? '' : 's'}`, String(days * 24)));
 const threadDrag = { source: null, marker: null, renderPending: false, indicatorsPending: false, pending: new Set(), orderPending: new Map(), type: 'application/x-remote-codex-thread' };
-let threadPress = null, disclosurePress = null, pendingThreadSelection = null, threadNavigation = 0;
+let threadPress = null, disclosurePress = null, pendingThreadSelection = null, threadLookup = null, threadNavigation = 0;
 const projectDrag = { source: null, pending: null, type: 'application/x-remote-codex-project' };
 const queueDrag = { source: null, type: 'application/x-remote-codex-queue' };
 const usage = { threads: new Map(), account: null, reading: null, generation: 0, updatedAt: 0, error: null, timer: null, model: null };
 const state = { owned: new Set(), resuming: new Map(), writerConflicts: new Set(), completions: new Map(), unread: new Set(), manualUnread: null, queues: new Map(), nativeQueues: new Map(), dispatching: new Set(), finished: new Set(), names: new Map(), titling: new Map(), newThreads: new Set(), titleTask: Promise.resolve(), titleRetries: new Map(), images: [], connected: false, connecting: false, threads: [], pinnedIds: new Set(), pinnedThreads: new Map(), failedPins: new Set(), pinning: new Set(), thread: null, threadCursor: null, turnCursor: null, active: new Map(), items: new Map(), requests: new Map(), requestCards: new Map(), models: [], loading: false, historyLoadFailed: false, sending: false, selection: 0, historyEvents: null, listGeneration: 0, folderPath: null, folderGeneration: 0 };
 const slash = { index: 0, matches: [], dismissed: null, skills: [], cwd: null, loading: false, generation: 0, skillOnly: false };
 const modes = { plan: false, catalog: [], threads: new Map() };
+const reasoning = { scope: null, model: null, choices: new Map(), draftBase: null, draftEffort: null };
 const compacting = new Map();
 const slashCommands = [
   { name: 'new', description: 'Start a new conversation' },
@@ -134,7 +138,7 @@ function renderModels() {
     $('model').append(group);
   }
   if (previous || [...$('model').options].some(option => option.value === previous)) selectSavedModel(previous);
-  syncComposerAgent(); updateEfforts(); updateBusy();
+  syncComposerAgent(); updateEfforts({ preserveDraft: $('model').value === previous }); updateBusy();
 }
 function selectSavedModel(model) {
   if (![...$('model').options].some(option => option.value === model)) {
@@ -146,17 +150,26 @@ function selectSavedModel(model) {
 }
 function trace(event, details) { try { api.log?.(event, details); } catch {} }
 function composerTarget() { return { machine: accessKey(), kind: 'composer', threadId: state.thread?.id || null, cwd: state.thread?.cwd || $('workspace').value.trim(), projectId: state.thread?.projectId || projects.selected || null }; }
-const composerExpected = saved => Object.fromEntries(['text', 'hours', 'model', 'effort', 'mode', 'access'].map(key => [key, saved?.[key] ?? null]));
-function composerSnapshot() { return { text: $('prompt').value, hours: Number($('send-time').value), model: $('model').value, effort: $('effort').value, mode: modes.plan ? 'plan' : 'default', access: $('permissions').value }; }
+const composerExpected = saved => Object.fromEntries(['text', 'hours', 'model', 'effort', 'explicitDefault', 'inheritEffort', 'mode', 'access'].map(key => [key, saved?.[key] ?? null]));
+function composerSnapshot() {
+  const draftEffort = state.thread ? null : reasoning.draftEffort;
+  return { text: $('prompt').value, hours: Number($('send-time').value), model: $('model').value,
+    effort: draftEffort ?? $('effort').value, explicitDefault: draftEffort === '', inheritEffort: !state.thread && draftEffort === null,
+    mode: modes.plan ? 'plan' : 'default', access: $('permissions').value };
+}
+function savedDraftEffort(saved, threadId) {
+  if (saved?.inheritEffort === true || typeof saved?.effort !== 'string') return null;
+  return threadId || saved.effort || saved.explicitDefault === true ? saved.effort : null;
+}
 function scheduleComposerDraft() {
-  if (!api.saveDraft || !drafts.target || drafts.suspended || drafts.restoring || state.sending || state.loading) return;
+  if (!api.saveDraft || !drafts.target || drafts.suspended || drafts.restoring || composerSending() || state.loading) return;
   drafts.dirty = true;
   clearTimeout(drafts.timer);
   drafts.timer = setTimeout(() => saveComposerDraft(true), composerAutosaveDelay);
 }
 function saveComposerDraft(deferred = false) {
   clearTimeout(drafts.timer); drafts.timer = null;
-  if (!api.saveDraft || !drafts.target || drafts.suspended || drafts.restoring || state.sending || state.loading) return false;
+  if (!api.saveDraft || !drafts.target || drafts.suspended || drafts.restoring || composerSending() || state.loading) return false;
   const pending = drafts.autosave;
   if (deferred && pending) return false;
   const target = drafts.target, snapshot = composerSnapshot(), images = state.images.filter(image => image.url);
@@ -168,7 +181,8 @@ function saveComposerDraft(deferred = false) {
     return true;
   }
   const patch = { ...snapshot, ...(changedImages || pending?.hasImages ? { images } : {}) };
-  const saved = () => {
+  const saved = revision => {
+    drafts.revision = revision ?? null;
     drafts.expected = composerExpected(snapshot.text || images.length ? snapshot : null);
     drafts.snapshot = snapshot;
     drafts.images = images.map(image => ({ image, url: image.url }));
@@ -184,10 +198,10 @@ function saveComposerDraft(deferred = false) {
   if (deferred && api.autosaveDraft) {
     const request = { id: crypto.randomUUID(), hasImages: changedImages };
     drafts.autosave = request;
-    api.autosaveDraft(target, patch, drafts.expected, request.id).then(() => {
+    api.autosaveDraft(target, patch, drafts.expected, request.id).then(revision => {
       if (drafts.autosave !== request) return;
       drafts.autosave = null;
-      saved();
+      saved(revision);
       if (drafts.dirty && !drafts.timer) scheduleComposerDraft();
     }, error => {
       if (drafts.autosave !== request) return;
@@ -197,8 +211,7 @@ function saveComposerDraft(deferred = false) {
   }
   drafts.autosave = null;
   try {
-    api.saveDraft(target, patch, drafts.expected, pending?.id);
-    saved();
+    saved(api.saveDraft(target, patch, drafts.expected, pending?.id));
     return true;
   } catch (error) { failed(error); return false; }
 }
@@ -270,6 +283,7 @@ function activateComposerDraft() {
   try {
     const saved = api.draft(target);
     drafts.target = target;
+    drafts.revision = saved?.revision ?? null;
     drafts.syncedRevision = conversationSync.status?.draftRevision;
     drafts.expected = composerExpected(saved);
     if (saved) {
@@ -283,10 +297,15 @@ function activateComposerDraft() {
         selectSavedModel(defaultModelFor(projectProvider));
       }
       syncComposerAgent();
-      updateEfforts(saved.effort);
+      const draftProvider = typeof saved.model === 'string' ? identityProvider(saved.model) : selectedProvider();
+      const draftEffort = (target.threadId || hasContent) && draftProvider === selectedProvider() ? savedDraftEffort(saved, target.threadId) : null;
+      updateEfforts({ draftEffort });
       if (['read-only', 'workspace-write', 'danger-full-access'].includes(saved.access)) $('permissions').value = saved.access;
       modes.plan = saved.mode === 'plan'; if (state.thread) modes.threads.set(state.thread.id, modes.plan);
-    } else { $('prompt').value = ''; state.images = []; $('send-time').value = '0'; }
+    } else {
+      $('prompt').value = ''; state.images = []; $('send-time').value = '0';
+      if (!target.threadId) updateEfforts({ draftEffort: null });
+    }
     renderImages(); drafts.snapshot = composerSnapshot(); drafts.images = state.images.map(image => ({ image, url: image.url })); drafts.dirty = false;
   } catch (error) { showError(`Could not restore unsent draft: ${error.message}`); }
   finally { drafts.restoring = false; }
@@ -310,7 +329,7 @@ function changeDraftProvider(projectId) {
   const restoreSource = () => {
     Object.assign(drafts, previous);
     model.value = previousModel;
-    updateEfforts(previous.snapshot?.effort);
+    updateEfforts({ draftEffort: savedDraftEffort(previous.snapshot, source.threadId) });
     try { api.draft(source); } catch {}
   };
   model.value = chosenModel;
@@ -555,12 +574,12 @@ function renderProviderSettings(options) {
 }
 function connectionBusy() {
   const working = thread => thread?.status?.type === 'active';
-  return state.connected && Boolean(state.active.size || state.dispatching.size || state.sending || state.commandBusy || working(state.thread) || state.threads.some(working) || [...state.pinnedThreads.values()].some(working));
+  return state.connected && Boolean(state.active.size || state.dispatching.size || composerSends.size || state.sending || state.commandBusy || working(state.thread) || state.threads.some(working) || [...state.pinnedThreads.values()].some(working));
 }
 function settingsBusy(next = settingsConnectionOptions()) {
   if (machineSettingsChanged(next)) return connectionBusy();
   const changed = new Set(changedProviders(next));
-  return state.connected && (state.sending || state.commandBusy || [...state.active.keys()].some(id => changed.has(identityProvider(id))) || [...state.threads, ...state.pinnedThreads.values(), state.thread].some(thread => thread?.status?.type === 'active' && changed.has(threadProvider(thread))));
+  return state.connected && (state.sending || composerSends.size > 0 || state.commandBusy || [...state.active.keys()].some(id => changed.has(identityProvider(id))) || [...state.threads, ...state.pinnedThreads.values(), state.thread].some(thread => thread?.status?.type === 'active' && changed.has(threadProvider(thread))));
 }
 function updateSettingsActions() {
   $('save-connect').hidden = state.connected && !connectionSettingsChanged();
@@ -672,7 +691,7 @@ function status(text) {
   updateBusy();
 }
 function canStopTurn() {
-  return state.connected && !state.connecting && !state.sending && !state.loading && !state.commandBusy && state.owned.has(state.thread?.id) && state.active.has(state.thread?.id) && !$('prompt').value.trim() && !state.images.length;
+  return state.connected && !state.connecting && !composerSending() && !state.loading && !state.commandBusy && state.owned.has(state.thread?.id) && state.active.has(state.thread?.id) && !$('prompt').value.trim() && !state.images.length;
 }
 function conversationAccess() {
   if (state.options?.mode !== 'local' || selectedProvider() !== 'codex' || !state.thread) return null;
@@ -772,7 +791,7 @@ function updateSendButton() {
   $('send').textContent = stop ? '■' : '↑'; $('send').classList.toggle('stop-send', stop);
   $('send').title = stop ? 'Stop task' : busy ? 'Send after the current turn finishes' : 'Send message';
   $('send').setAttribute('aria-label', stop ? 'Stop task' : 'Send message');
-  $('send').disabled = !stop && modelUnavailable() || agentMetadata(selectedProvider())?.connected === false || !state.connected || state.connecting || state.sending || state.commandBusy || state.loading || interrupting || queueLocked(state.queues.get(queueKey(state.thread?.id))) || state.images.some(image => !image.url);
+  $('send').disabled = !stop && modelUnavailable() || agentMetadata(selectedProvider())?.connected === false || !state.connected || state.connecting || composerSending() || state.commandBusy || state.loading || openingConversation() || interrupting || queueLocked(state.queues.get(queueKey(state.thread?.id))) || state.images.some(image => !image.url);
   if (!stop && (state.messageEdit || conversationReadOnly())) $('send').disabled = true;
   $('send-time').disabled = $('send').disabled;
   renderConversationAccess();
@@ -793,26 +812,28 @@ function updateBusy(threadId = null) {
   const compact = state.connected && compacting.has(state.thread?.id);
   const busy = compact || state.owned.has(state.thread?.id) && Boolean(state.active.get(state.thread?.id));
   const waiting = interactionStatus(state.thread?.id);
-  const sending = state.sending || state.resending && state.resending.threadId === state.thread?.id;
+  const sending = composerSending() || state.resending && state.resending.threadId === state.thread?.id;
+  const opening = openingConversation();
   $('writer-notice').hidden = !state.writerConflicts.has(queueKey(state.thread?.id));
-  $('activity').hidden = !$('writer-notice').hidden && !busy && !sending && !state.loading;
+  $('activity').hidden = !$('writer-notice').hidden && !busy && !sending && !state.loading && !opening;
   $('retry-writer').disabled = state.sending || state.loading || !state.connected;
   updateSendButton();
   updateSettingsActions();
-  $('attach-images').disabled = state.sending || state.loading;
+  $('attach-images').disabled = composerSending() || state.loading || opening;
   const offline = !state.connected && canUseOffline();
   const offlineStatus = state.offlineHistory === 'cached' ? 'Offline · Saved messages · Drafts stay here'
     : state.offlineHistory === 'unavailable' ? 'Offline · No saved messages on this computer' : 'Offline · Drafts stay here';
   const historyStatus = state.offlineHistory === 'cached'
     ? state.connecting || state.loading ? 'Saved messages · Refreshing conversation…' : 'Saved messages · Live history unavailable'
     : '';
-  $('prompt').disabled = state.loading || state.connecting && !offline || drafts.suspended;
-  $('prompt').readOnly = state.sending || Boolean(state.commandBusy);
+  $('prompt').disabled = opening || state.loading || state.connecting && !offline || drafts.suspended;
+  $('prompt').readOnly = composerSending() || Boolean(state.commandBusy);
   $('timeline').classList.toggle('loading', state.loading && !state.historyView);
   $('activity').classList.toggle('busy', busy && !waiting);
   $('activity').classList.toggle('waiting', Boolean(waiting));
-  $('activity').textContent = sending ? 'Sending…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
-  $('model').disabled = state.loading || busy;
+  $('activity').textContent = opening ? 'Opening conversation…' : sending ? 'Sending…' : historyStatus && state.connected ? historyStatus : state.loading ? (state.historyView ? 'Refreshing conversation…' : 'Loading conversation…') : waiting || (compact ? 'Compacting context…' : busy ? `${agentName()} is working ${isLocal() ? 'locally' : 'on the server'}…` : offline ? offlineStatus : '');
+  $('model').disabled = state.loading || busy || state.sending && !state.thread;
+  $('workspace').readOnly = state.sending;
   $('effort').disabled = state.loading || busy;
   $('permissions').disabled = state.loading || busy;
   $('new-chat').disabled = state.connecting && !offline || state.sending || state.commandBusy;
@@ -1242,7 +1263,16 @@ function canReadSidebarThread(thread) {
 }
 function nextThreadNavigation() {
   pendingThreadSelection = null;
-  return ++threadNavigation;
+  threadNavigation++;
+  if (threadLookup) {
+    trace('thread.lookup.canceled', { threadId: threadLookup.threadId });
+    threadLookup = null;
+    updateBusy();
+  }
+  return threadNavigation;
+}
+function openingConversation() {
+  return Boolean(threadLookup && threadLookup.options === state.options && threadLookup.selection === state.selection && state.connected);
 }
 function timelineSelection() {
   const selection = document.getSelection();
@@ -1264,9 +1294,13 @@ function finishDisclosurePress(press) {
   resumeSidebarSelection();
 }
 async function readThreadForNavigation(threadId, navigation) {
+  const lookup = threadLookup = { options: state.options, selection: state.selection, threadId };
+  trace('thread.lookup.started', { threadId, previousThreadId: state.thread?.id });
+  updateBusy();
   try { return await readThreadMetadata(threadId); }
   finally {
     while (navigation === threadNavigation && disclosurePress?.navigation === navigation) await disclosurePress.finished;
+    if (threadLookup === lookup) { threadLookup = null; updateBusy(); }
   }
 }
 function matchesThreadRead(result, id) {
@@ -2215,6 +2249,7 @@ function resetThread(folder, projectProvider) {
   renderConversationNote();
   $('prompt').value = '';
   automaticNewChatModel = { provider: projectProvider, model: newChatModel(projectProvider) };
+  reasoning.draftEffort = null;
   selectSavedModel(automaticNewChatModel.model);
   updateEfforts();
   projects.selected = newChatProject(projectProvider, automaticNewChatModel.model);
@@ -2266,7 +2301,7 @@ function setThread(thread, reuseSidebar = false) {
   }
   syncComposerAgent();
   renderScopedError(previous?.id !== thread.id);
-  if (!keepDraftSettings) updateEfforts(thread.reasoningEffort);
+  if (!keepDraftSettings) updateEfforts({ preferred: thread.reasoningEffort });
   activateComposerDraft();
   if (reuseSidebar) updateThreadSelection(previous, thread); else renderThreads();
   renderRequests();
@@ -2551,6 +2586,7 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, pre
   flushStreamedItems();
   closeMessageEdit({ save: true });
   const switching = state.thread?.id !== thread.id;
+  const activeBeforeRead = state.active.get(thread.id);
   const keepOffline = !switching && state.offlineHistory === 'cached';
   const previousLoadingThread = switching && state.loading ? state.thread?.id : null;
   if (switching) rememberTimeline();
@@ -2608,6 +2644,7 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, pre
     const history = await readInitialTurns(thread.id, view, () => selection === state.selection);
     if (selection !== state.selection) return;
     if (history.data[0]?.id) observedTurns.set(queueKey(thread.id), history.data[0].id);
+    const activeDuringRead = state.active.get(thread.id);
     state.active.delete(thread.id);
     compacting.delete(thread.id);
     for (const turn of [...history.data].reverse()) {
@@ -2619,6 +2656,8 @@ async function openThread(thread, allowBusy = false, refreshHistory = false, pre
         compacting.set(thread.id, { itemId: last.id, turnId: turn.id });
       }
     }
+    if (activeDuringRead && activeDuringRead !== activeBeforeRead && !state.finished.has(activeDuringRead)
+        && !history.data.some(turn => turn.id === activeDuringRead)) state.active.set(thread.id, activeDuringRead);
     state.offlineHistory = null;
     applyInitialTurns(history, result.thread, history.replaceCached ? null : view);
     const buffered = state.historyEvents;
@@ -2821,6 +2860,18 @@ function selectedMarkdownTail(firstChanged) {
   for (let node = firstChanged; node; node = node.nextSibling) if (range.intersectsNode(node)) return range;
   return null;
 }
+$('timeline').addEventListener('dblclick', event => {
+  if (event.shiftKey) return;
+  const code = event.target.closest('.message-body code');
+  const selection = document.getSelection();
+  if (!code || selection?.isCollapsed !== false) return;
+  const range = selection.getRangeAt(0);
+  if (!range.intersectsNode(code)) return;
+  const bounds = document.createRange();
+  bounds.selectNodeContents(code);
+  if (range.compareBoundaryPoints(Range.START_TO_START, bounds) < 0) range.setStart(bounds.startContainer, bounds.startOffset);
+  if (range.compareBoundaryPoints(Range.END_TO_END, bounds) > 0) range.setEnd(bounds.endContainer, bounds.endOffset);
+});
 document.addEventListener('selectionchange', () => {
   const selection = document.getSelection();
   const range = selection?.isCollapsed === false ? selection.getRangeAt(0) : null;
@@ -3371,6 +3422,7 @@ function renderItem(item, prepend = false, turnId = null, container = $('message
 }
 
 function renderImages() {
+  restoreComposerReasoning();
   $('attachments').replaceChildren();
   $('attachments').hidden = !state.images.length;
   for (const entry of state.images) {
@@ -3380,13 +3432,13 @@ function renderImages() {
     }
     const label = document.createElement('span'); label.textContent = entry.url ? entry.name : 'Reading…'; card.append(label);
     const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.setAttribute('aria-label', `Remove ${entry.name}`);
-    remove.onclick = () => { if (state.sending) return; state.images = state.images.filter(image => image !== entry); renderImages(); updateBusy(); };
+    remove.onclick = () => { if (composerSending()) return; state.images = state.images.filter(image => image !== entry); renderImages(); updateBusy(); };
     card.append(remove); $('attachments').append(card);
   }
   saveComposerDraft();
 }
 function addImages(files) {
-  if (state.sending || state.loading) return;
+  if (composerSending() || state.loading) return;
   for (const file of files) {
     if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) { showError('Choose PNG, JPEG, WebP, or GIF images.'); continue; }
     if (!file.size || state.images.length >= 10 || file.size + state.images.reduce((total, image) => total + image.size, 0) > 20 * 1024 * 1024) { showError('Attach up to 10 images, 20 MB total.'); continue; }
@@ -3518,7 +3570,7 @@ function selectControl(id, value = '') {
   if (value) {
     const option = [...control.options].find(option => option.value === value || option.textContent.toLowerCase() === value.toLowerCase());
     if (!option) throw new Error('Choose one of the available options.');
-    control.value = option.value; control.dispatchEvent(new Event('change')); return;
+    control.value = option.value; control.dispatchEvent(new Event('change', { bubbles: true })); return;
   }
   control.focus();
   try { control.showPicker(); } catch {}
@@ -3528,7 +3580,9 @@ function skillInputs(text, existing = [], cwd = state.thread?.cwd || $('workspac
   const scope = zcode && state.thread?.cwd === cwd ? state.thread.id : cwd;
   const available = slash.cwd === scope ? slash.skills : [];
   const selected = new Set(zcode ? retained.map(skill => skill.name) : []);
-  const candidates = [...retained, ...[...existing, ...available].filter(skill => !selected.has(skill.name))];
+  return matchingSkillInputs(text, [...retained, ...[...existing, ...available].filter(skill => !selected.has(skill.name))]);
+}
+function matchingSkillInputs(text, candidates) {
   const tokens = new Set(text.split(/\s+/));
   return [...new Map(candidates.map(skill => [skill.path, skill])).values()].filter(skill => tokens.has('$' + skill.name)).map(skill => ({ type: 'skill', name: skill.name, path: skill.path }));
 }
@@ -3538,17 +3592,22 @@ function collaborationParams(message) {
   const preset = catalog.find(entry => entry.mode === message.mode);
   if (!preset && message.mode === 'plan') throw new Error(`Plan mode is unavailable for ${agentName(provider)}.`);
   if (!catalog.length) return {};
-  const chosen = message.model || message.thread.model;
-  const model = chosen && !chosen.endsWith(':model:') ? chosen : state.models.find(model => (model.provider || 'codex') === provider && model.isDefault)?.model;
+  const defaultModel = defaultModelFor(provider);
+  const chosen = message.model && message.model !== defaultModel ? message.model : message.thread.model;
+  const model = chosen && chosen !== defaultModel ? chosen : composerReasoningModel(provider, defaultModel)?.model;
   if (!preset || !model) throw new Error('Select a model before using Plan mode.');
-  return { collaborationMode: { mode: message.mode, settings: { model, reasoning_effort: message.effort || preset.reasoning_effort || null, developer_instructions: null } } };
+  const catalogModel = composerReasoningModel(provider, model);
+  const effort = [message.effort, preset.reasoning_effort].find(effort => effort && (
+    modelSupportsEffort(catalogModel, effort) || !catalogModel?.supportedReasoningEfforts && effort === message.effort
+  )) ?? null;
+  return { collaborationMode: { mode: message.mode, settings: { model, reasoning_effort: effort, developer_instructions: null } } };
 }
 function showCommandInfo(title, text) {
   $('command-title').textContent = title; $('command-info').textContent = text;
   if (!$('command-dialog').open) $('command-dialog').showModal();
 }
 async function executeSlash(value) {
-  if (state.sending || state.commandBusy || state.loading) return;
+  if (composerSending() || state.commandBusy || state.loading) return;
   const match = value.match(/^\/([a-z-]+)(?:\s+([\s\S]*))?$/i);
   if (!match) { slash.dismissed = null; updateSlash(); return; }
   const command = match[1].toLowerCase(); const args = match[2]?.trim() || '';
@@ -3570,7 +3629,9 @@ async function executeSlash(value) {
         showCommandInfo('Conversation status', `${status}\nAccount: ${account?.email || account?.name || account?.provider || 'Unavailable'}`);
       } else showCommandInfo('Conversation status', status);
     } else if (command === 'skills') {
-      await loadSkills(true); slash.skillOnly = true; slash.dismissed = null; $('prompt').value = '/'; updateSlash(false);
+      await loadSkills(true);
+      restoreComposerReasoning();
+      slash.skillOnly = true; slash.dismissed = null; $('prompt').value = '/'; updateSlash(false);
     } else if (command === 'plan') {
       if (!state.connected) throw new Error(`Connect to ${agentName()} first.`);
       if (!modes.catalog.length) modes.catalog = (await rpc('collaborationMode/list')).data;
@@ -3599,7 +3660,7 @@ async function executeSlash(value) {
       showCommandInfo('MCP servers', servers.map(server => `${server.name} · ${server.status ?? server.authStatus}\n${server.toolCount ?? Object.keys(server.tools || {}).length} tools`).join('\n\n') || 'No MCP servers configured.');
     }
   } catch (error) { if (!$('prompt').value) $('prompt').value = value; showError(error); }
-  finally { state.commandBusy = false; updateBusy(); }
+  finally { state.commandBusy = false; restoreComposerReasoning(); updateBusy(); }
 }
 function editQueuedMessage(queue, message) {
   if (state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
@@ -3762,10 +3823,14 @@ async function refreshConversationSync() {
       else if (changedRows.size) renderThreadIndicators(changedRows);
       if (draftsChanged) refreshDraftIndicators(true);
       renderConversationSyncNotice();
-      if ((sync.draftRevision == null || drafts.syncedRevision !== sync.draftRevision) && !state.loading && !state.sending && !drafts.suspended && !drafts.dirty && target && target === drafts.target && snapshot === drafts.snapshot) {
+      if ((sync.draftRevision == null || drafts.syncedRevision !== sync.draftRevision) && !state.loading && !composerSending() && !drafts.suspended && !drafts.dirty && target && target === drafts.target && snapshot === drafts.snapshot) {
         const value = api.draft(target);
         drafts.syncedRevision = sync.draftRevision;
-        if ((value?.text || '') !== $('prompt').value || JSON.stringify(value?.images || []) !== JSON.stringify(state.images)) {
+        const expected = drafts.expected;
+        const reasoningChanged = !target.threadId && (
+          (value?.model ?? null) !== expected?.model || savedDraftEffort(value) !== savedDraftEffort(expected)
+        );
+        if (reasoningChanged || (value?.text || '') !== $('prompt').value || JSON.stringify(value?.images || []) !== JSON.stringify(state.images)) {
           drafts.target = null; activateComposerDraft(); updateBusy();
         }
       }
@@ -3779,7 +3844,7 @@ async function refreshSchedules() {
   if (!api.scheduledTasks) return;
   const generation = ++schedules.generation;
   const tasks = await api.scheduledTasks();
-  if (generation !== schedules.generation) return;
+  if (tasks === null || generation !== schedules.generation) return;
   if (JSON.stringify(tasks) === JSON.stringify(schedules.tasks)) return;
   schedules.tasks = tasks; renderSchedules(); renderThreadIndicators();
 }
@@ -3888,19 +3953,20 @@ function renderSchedules() {
       if (pending && !task.needsReview) {
         time.dateTime = task.runAt;
         time.textContent = scheduledTimeLabel(task.runAt);
-        const waiting = task.sharedTo && !task.sharedImported && !task.shared ? ' · Waiting to sync' : '';
+        const waiting = task.sharedConflict ? ' · Schedule conflict' : task.sharedTo && !task.sharedImported && !task.shared ? ' · Waiting to sync' : '';
         label.replaceChildren('Scheduled · ', time, `${waiting} · ${task.prompt}`);
       } else {
-        const status = task.needsReview ? 'Run status unknown; check sending computer' : task.status === 'claimed' ? 'Preparing scheduled message' : task.status === 'sending' ? 'Sending scheduled message' : 'Unconfirmed; check history';
+        const status = task.status === 'duplicate' ? 'Duplicate schedule held for review' : task.needsReview ? 'Run status unknown; check sending computer' : task.status === 'claimed' ? 'Preparing scheduled message' : task.status === 'sending' ? 'Sending scheduled message' : 'Unconfirmed; check history';
         label.textContent = `${status} · ${task.prompt}`;
       }
-      label.title = `${new Date(task.runAt).toLocaleString()}\n${task.prompt}${task.error ? '\n' + task.error : ''}`;
+      const error = task.sharedConflict || task.error;
+      label.title = `${new Date(task.runAt).toLocaleString()}\n${task.prompt}${error ? '\n' + error : ''}`;
       entry.task = task;
     }
     const controls = [label];
     if (pending) {
       controls.push(edit);
-      if (canSendNow) {
+      if (canSendNow && !task.sharedConflict) {
         sendNow.disabled = !state.connected || state.connecting || schedules.sendingNow.has(task.id);
         controls.push(sendNow);
       }
@@ -3997,9 +4063,11 @@ async function retryQueue(queue, message = queue.messages[0]) {
   renderQueue();
   const current = () => pendingQueueRetry(queue) === retry && state.connected && queue.machine === accessKey() && state.queues.get(queue.key) === queue;
   try {
-    await ensureWritable(queue.thread.id);
-    if (!current()) return;
-    await reconcileActiveTurn(queue.thread.id, retry);
+    if (!message.scheduleHours) {
+      await ensureWritable(queue.thread.id);
+      if (!current()) return;
+      await reconcileActiveTurn(queue.thread.id, retry);
+    }
     if (!current()) return;
     retry.ready = true;
     renderQueue();
@@ -4010,11 +4078,13 @@ async function retryQueue(queue, message = queue.messages[0]) {
 }
 async function steerQueuedMessage(queue, message) {
   const threadId = queue.thread.id, options = state.options;
-  const turnId = state.active.get(threadId);
-  if (message.review || !supports('turn/steer', threadProvider(queue.thread)) || !turnId || !state.connected || !state.owned.has(threadId) || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.sending || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
-  const steering = { message, options, turnId, ready: false, completed: false, dispatching: false, flushPending: false };
+  const turnId = state.active.get(threadId), provider = threadProvider(queue.thread);
+  if (message.review || message.scheduleHours || !supports('turn/steer', provider) || !turnId || !state.connected || !state.owned.has(threadId) || queue.machine !== accessKey() || state.queues.get(queue.key) !== queue || !queue.messages.includes(message) || state.sending || state.dispatching.has(queue.key) || queue.saving || queue.editing || queue.steering || queueLocked(queue)) return;
+  const followsCurrentTurn = provider === 'zcode';
+  const steering = { message, options, turnId, followsCurrentTurn, ready: followsCurrentTurn, completed: false, dispatching: false, flushPending: false };
   queue.steering = steering;
   renderQueue();
+  if (followsCurrentTurn) return flushQueue(threadId);
   const current = () => state.options === options && queue.steering === steering && state.queues.get(queue.key) === queue;
   try { await reconcileActiveTurn(threadId); }
   catch (error) {
@@ -4062,7 +4132,7 @@ function renderQueue() {
     if (retryButton.disabled !== retryDisabled) retryButton.disabled = retryDisabled;
     const controls = [handle, label, edit];
     if (queue.paused && !retrying) controls.push(retryButton);
-    if (!message.review && canSteer) controls.push(steer);
+    if (!message.review && !message.scheduleHours && canSteer) controls.push(steer);
     controls.push(remove);
     reconcileChildren(row, controls);
     children.push(row); rows.set(message, entry);
@@ -4106,7 +4176,7 @@ function buildQueueRow(queue, message) {
     return button;
   };
   const edit = action('Edit', async () => editQueuedMessage(queue, message));
-  const retry = action('Retry', async () => retryQueue(queue, message));
+  const retry = action(message.scheduleHours ? 'Retry schedule' : 'Retry', async () => retryQueue(queue, message));
   const steer = action('Steer', () => steerQueuedMessage(queue, message));
   const remove = action('×', async () => {
     const previous = queue.messages;
@@ -4185,9 +4255,11 @@ async function reorderQueuedMessage(queue, source, target, after, options = stat
   if (options === state.options) await flushQueue(queue.thread.id);
 }
 function turnSettings(message) {
+  const collaboration = collaborationParams(message);
+  const effort = message.effort && (!collaboration.collaborationMode || collaboration.collaborationMode.settings.reasoning_effort === message.effort) ? message.effort : null;
   return {
-    threadId: message.thread.id, ...collaborationParams(message),
-    ...(message.model ? { model: message.model } : {}), ...(message.effort ? { effort: message.effort } : {}),
+    threadId: message.thread.id, ...collaboration,
+    ...(message.model ? { model: message.model } : {}), ...(effort ? { effort } : {}),
     approvalPolicy: message.access.approvalPolicy,
     sandboxPolicy: message.access.sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [message.thread.cwd], networkAccess: true } : { type: message.access.sandbox === 'read-only' ? 'readOnly' : 'dangerFullAccess' }
   };
@@ -4223,37 +4295,47 @@ async function submitMessage(message, steer = false, repairReasoning = false, si
   const key = message.machine + ':' + message.thread.id;
   if (state.dispatching.has(key)) throw new Error('A message is already being sent.');
   const turnId = state.active.get(message.thread.id);
-  if (steer && !turnId) throw new Error('This turn finished. Send the message as a follow-up.');
+  const zcodeSteer = steer && threadProvider(message.thread) === 'zcode';
+  if (steer && !zcodeSteer && !turnId) throw new Error('This turn finished. Send the message as a follow-up.');
   if (accessKey() === message.machine) setCompletion(message.thread.id);
   state.dispatching.add(key); updateBusy();
   trace('message.dispatch', { machine: message.machine, threadId: message.thread.id, turnId, steer, owned: state.owned.has(message.thread.id) });
   const visible = () => accessKey() === message.machine && state.thread?.id === message.thread.id;
   const temporary = 'pending-' + crypto.randomUUID();
   if (visible()) { renderItem({ type: 'userMessage', id: temporary, content: message.input }); scrollToBottom(); }
+  const removeTemporary = () => {
+    if (!visible()) return;
+    state.items.get(temporary)?.element.remove();
+    state.items.delete(temporary);
+  };
   let startedTurn;
   try {
     if (!state.owned.has(message.thread.id)) await ensureWritable(message.thread.id);
-    if (steer) await rpc('turn/steer', { threadId: message.thread.id, input: message.input, expectedTurnId: turnId }, false, signal);
-    else {
+    if (steer) {
+      const result = await rpc('turn/steer', { threadId: message.thread.id, input: message.input, ...(!zcodeSteer && { expectedTurnId: turnId }) }, false, signal);
+      if (zcodeSteer) startedTurn = result.turn;
+    } else {
       const settings = turnSettings(message);
       const zcodeReview = message.review && threadProvider(message.thread) === 'zcode';
       if (message.review && !zcodeReview) await rpc('thread/settings/update', settings, false, signal);
       const result = message.review ? await rpc('review/start', { ...(zcodeReview ? { model: settings.model, effort: settings.effort } : {}), threadId: message.thread.id, target: { type: 'uncommittedChanges' }, delivery: 'inline' }, false, signal) : await rpc('turn/start', { ...settings, input: message.input }, repairReasoning, signal);
       startedTurn = result.turn;
-      if (accessKey() === message.machine && startedTurn.status === 'inProgress' && !state.finished.has(startedTurn.id)) state.active.set(message.thread.id, startedTurn.id);
     }
+    if (startedTurn?.status === 'queued') removeTemporary();
+    if (accessKey() === message.machine && startedTurn?.status === 'inProgress' && !state.finished.has(startedTurn.id)) state.active.set(message.thread.id, startedTurn.id);
     if (accessKey() === message.machine) { state.newThreads.delete(message.thread.id); requestTitle({ ...message.thread, preview: message.text }); }
     trace('message.accepted', { machine: message.machine, threadId: message.thread.id, steer });
     return startedTurn;
   } catch (error) {
     trace('message.failed', { machine: message.machine, threadId: message.thread.id, steer, error: error.message });
-    if (visible()) { state.items.get(temporary)?.element.remove(); state.items.delete(temporary); }
+    removeTemporary();
     throw error;
   } finally { state.dispatching.delete(key); updateBusy(); }
 }
 async function sendQueued(queue, message, steering = null, repairReasoning = false, retry = null) {
   const options = state.options;
   const threadId = queue.thread.id;
+  const scheduling = Boolean(message.scheduleHours);
   const reportError = threadErrorHandler(threadId);
   const selected = () => {
     if (steering) return queue.steering === steering && queue.messages.includes(message);
@@ -4261,15 +4343,15 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     if (retry) return queue.retry === retry && queue.messages.includes(message);
     return !queue.paused && queue.messages[0] === message;
   };
-  const canSteer = () => steering && state.active.get(threadId) === steering.turnId;
-  const ready = () => state.options === options && state.connected && accessKey() === queue.machine && state.queues.get(queue.key) === queue && selected() && !state.sending && !state.dispatching.has(queue.key) && !queue.saving && !queueLocked(queue) && !queue.editing && (canSteer() || !turnBlocksSend(threadId) && (!steering || steering.completed));
+  const canSteer = () => steering && (steering.followsCurrentTurn || state.active.get(threadId) === steering.turnId);
+  const ready = () => state.options === options && state.connected && accessKey() === queue.machine && state.queues.get(queue.key) === queue && selected() && !state.sending && !composerSends.has(queue.key) && !state.dispatching.has(queue.key) && !queue.saving && !queueLocked(queue) && !queue.editing && (scheduling || canSteer() || !turnBlocksSend(threadId) && (!steering || steering.completed));
   const deferred = phase => trace('queue.deferred', { machine: queue.machine, threadId: queue.thread.id, phase, connected: state.connected, working: state.active.has(queue.thread.id), paused: queue.paused, queueLength: queue.messages.length });
   if (!ready()) return;
   let attempted = false, sent = false, pendingSend;
   try {
     await persistQueue(queue);
     if (!ready()) { deferred('after-save'); return; }
-    if (!state.owned.has(queue.thread.id)) await ensureWritable(queue.thread.id);
+    if (!scheduling && !state.owned.has(threadId)) await ensureWritable(threadId);
     if (!ready()) { deferred('after-resume'); return; }
     const awaited = !steering && !retry && queue.mobileAwaitedTurn;
     if (awaited) {
@@ -4300,14 +4382,20 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
       if (!found || !sawNewer) { await pauseQueue(queue, 'turn-unconfirmed'); return; }
     }
     attempted = true;
-    if (api.mobile) {
-      pendingSend = new AbortController();
-      queue.pendingSend = pendingSend;
-    }
-    if (retry) retry.completedTurns = new Set();
     clearTimeout(deferredQueueRows.get(message));
-    const turn = await submitMessage(message, Boolean(canSteer()), repairReasoning, pendingSend?.signal);
-    if (retry?.completedTurns.has(turn?.id) && state.connected && state.options === options) playCompletionSound();
+    if (scheduling) {
+      state.dispatching.add(queue.key);
+      updateBusy();
+      await api.scheduleMessage({ ...message, turnSettings: turnSettings(message) }, message.scheduleHours);
+    } else {
+      if (api.mobile) {
+        pendingSend = new AbortController();
+        queue.pendingSend = pendingSend;
+      }
+      if (retry) retry.completedTurns = new Set();
+      const turn = await submitMessage(message, Boolean(canSteer()), repairReasoning, pendingSend?.signal);
+      if (retry?.completedTurns.has(turn?.id) && state.connected && state.options === options) playCompletionSound();
+    }
     if (awaited && queue.mobileAwaitedTurn === awaited) delete queue.mobileAwaitedTurn;
     if (queue.retry?.message === message) queue.retry = null;
     queue.messages = queue.messages.filter(entry => entry !== message);
@@ -4318,19 +4406,23 @@ async function sendQueued(queue, message, steering = null, repairReasoning = fal
     if (api.mobile && (!attempted || error.requestNotSent) && (!state.connected || state.options !== options)) return;
     trace('queue.failed', { machine: queue.machine, threadId: queue.thread.id, queueLength: queue.messages.length, error: error.message });
     await pauseQueue(queue, 'send-failed').catch(reportError);
-    reportError(error.requestNotSent ? error : `Queued message was not confirmed: ${error.message} Check history before retrying.`);
+    reportError(scheduling || error.requestNotSent ? error : `Queued message was not confirmed: ${error.message} Check history before retrying.`);
   } finally {
     if (attempted) deferredQueueRows.delete(message);
     if (retry) delete retry.completedTurns;
     if (pendingSend && queue.pendingSend === pendingSend) delete queue.pendingSend;
-    renderQueue();
+    if (scheduling && attempted) {
+      state.dispatching.delete(queue.key);
+      updateBusy();
+    } else renderQueue();
   }
+  if (scheduling && attempted && state.options === options) await refreshSchedules().catch(sent ? reportError : () => {});
   return sent;
 }
 async function flushQueue(threadId, repairReasoning = false) {
   const queue = state.queues.get(queueKey(threadId));
   if (api.mobile && state.connecting) return;
-  if (!queue || queue.editing || queue.saving || queueLocked(queue) || !state.connected || state.sending || state.dispatching.has(queue.key) || (state.loading && state.thread?.id === threadId)) return;
+  if (!queue || queue.editing || queue.saving || queueLocked(queue) || !state.connected || state.sending || composerSends.has(queue.key) || state.dispatching.has(queue.key) || (state.loading && state.thread?.id === threadId)) return;
   const steering = queue.steering;
   if (steering) {
     if (!steering.ready) return;
@@ -4338,7 +4430,7 @@ async function flushQueue(threadId, repairReasoning = false) {
     if (steering.options !== state.options || !queue.messages.includes(steering.message)) {
       await pauseQueue(queue, 'steer-changed'); return;
     }
-    if (state.active.get(threadId) !== steering.turnId) {
+    if (!steering.followsCurrentTurn && state.active.get(threadId) !== steering.turnId) {
       if (turnBlocksSend(threadId)) return;
       if (!steering.completed) {
         await pauseQueue(queue, 'steer-unconfirmed');
@@ -4358,11 +4450,10 @@ async function flushQueue(threadId, repairReasoning = false) {
     if (resume && state.options === steering.options && state.queues.get(queue.key) === queue) await flushQueue(threadId);
     return;
   }
-  if (turnBlocksSend(threadId)) return;
   const pendingRetry = queue.paused ? pendingQueueRetry(queue) : null;
   const retry = pendingRetry?.ready ? pendingRetry : null;
   const message = queue.paused ? retry?.message : queue.messages[0];
-  if (!message) return;
+  if (!message || !message.scheduleHours && turnBlocksSend(threadId)) return;
   await sendQueued(queue, message, null, repairReasoning || Boolean(retry), retry);
   if (!queue.paused && queue.messages.length && !turnBlocksSend(threadId)) await flushQueue(threadId);
 }
@@ -4370,7 +4461,8 @@ function resumeSteeringAfterNavigation(threadId) {
   if (threadId && state.queues.get(queueKey(threadId))?.steering?.ready) flushQueue(threadId).catch(threadErrorHandler(threadId));
 }
 function shortcutUnavailable(shortcut) {
-  if (shortcut?.mode === 'fill') return state.connecting && (state.connected || !canUseOffline()) || state.sending || state.loading || state.commandBusy || drafts.suspended;
+  if (openingConversation()) return true;
+  if (shortcut?.mode === 'fill') return state.connecting && (state.connected || !canUseOffline()) || composerSending() || state.loading || state.commandBusy || drafts.suspended;
   return Boolean(state.messageEdit) || conversationReadOnly() || modelUnavailable() || !state.connected || state.connecting || state.loading || state.commandBusy || queueLocked(state.queues.get(queueKey(state.thread?.id)));
 }
 function promptSkillNames(text) { return [...new Set(text.split(/\s+/).filter(token => /^\$[a-zA-Z_][\w:.-]*$/.test(token)).map(token => token.slice(1)))]; }
@@ -4392,7 +4484,7 @@ async function runShortcut(shortcut) {
     return;
   }
   const options = state.options, selection = state.selection, failure = state.lastSendFailure;
-  let pendingSend = state.sendOperation;
+  let pendingSend = composerSend();
   const last = state.shortcutTask;
   const previous = last?.options === options && last?.selection === selection ? last : null;
   const waiting = previous && !previous.finished;
@@ -4402,8 +4494,9 @@ async function runShortcut(shortcut) {
     if (!current()) return;
     if (pendingSend) { await pendingSend.ready; if (!current() || !state.thread) return; }
     const skills = await resolvePromptSkills(shortcut.prompt, true);
-    if (state.sendOperation && state.sendOperation !== pendingSend) {
-      pendingSend = state.sendOperation;
+    const currentSend = composerSend();
+    if (currentSend && currentSend !== pendingSend) {
+      pendingSend = currentSend;
       await pendingSend.ready;
       if (!current() || !state.thread) return;
     }
@@ -4529,22 +4622,31 @@ async function enqueueMessage(message, paused = false, first = false) {
 }
 async function send(event, steer = false, action = null) {
   event?.preventDefault();
-  if (state.messageEdit || state.connecting || queueLocked(state.queues.get(queueKey(state.thread?.id)))) return;
+  if (openingConversation() || state.messageEdit || state.connecting || queueLocked(state.queues.get(queueKey(state.thread?.id)))) return;
   if (!state.connected && canUseOffline()) return;
   const shortcut = typeof action?.shortcut === 'string';
   const rawText = shortcut ? action.shortcut : $('prompt').value; const text = rawText.trim();
   if (!action && !steer && /^\/[a-z-]*(?:\s|$)/i.test(text)) { await executeSlash(text); return; }
   if (state.commandBusy && !action) return;
   const images = shortcut ? [] : [...state.images];
-  if ((!text && !images.length) || images.some(image => !image.url) || !state.connected || state.sending && (!shortcut || !state.thread) || state.loading) return;
+  if ((!text && !images.length) || images.some(image => !image.url) || !state.connected || composerSending() && (!shortcut || !state.thread) || state.loading) return;
   if (modelUnavailable()) { showError(`${agentName()} model is unavailable. Reconnect or select another model.`); return; }
   if (conversationReadOnly()) { showError('Use this conversation on this computer before sending messages.'); return; }
   dismissError();
   saveComposerDraft(); const originalDraft = drafts.target;
+  const firstDraft = !state.thread && !shortcut && api.saveDraftIfEmpty ? { ...composerSnapshot(), images } : null;
   const delayHours = !steer && !action ? Number($('send-time').value) : 0;
-  const input = [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...images.map(image => ({ type: 'image', url: image.url })), ...skillInputs(text, action?.skills)];
+  const input = [...(text ? [{ type: 'text', text, text_elements: [] }] : []), ...images.map(image => ({ type: 'image', url: image.url }))];
+  const cachedSkills = skillInputs(text, action?.skills);
   const access = policy();
-  const message = { draftId: crypto.randomUUID(), text, images, input, access, review: Boolean(action?.review), mode: modes.plan ? 'plan' : 'default', model: $('model').value, effort: $('effort').value, machine: accessKey(), thread: state.thread };
+  const message = { draftId: crypto.randomUUID(), text, images, input: [...input, ...cachedSkills], access, review: Boolean(action?.review), mode: modes.plan ? 'plan' : 'default', model: $('model').value, effort: $('effort').value, machine: accessKey(), thread: state.thread };
+  const provider = selectedProvider();
+  const expectedModel = !message.thread ? composerReasoningModel(provider, message.model)?.model ?? message.model : null;
+  const draftEffort = shortcut ? null : reasoning.draftEffort;
+  let explicitDefault = !message.thread && message.effort === ''
+    && (draftEffort === '' || savedModelReasoning(message.machine, provider, expectedModel) === '');
+  const cwd = $('workspace').value.trim();
+  const projectId = projects.selected && identityProvider(projects.selected) === provider ? projects.selected : null;
   const options = state.options; const selection = state.selection;
   trace('send.requested', { machine: message.machine, threadId: state.thread?.id, delayHours, working: state.active.has(state.thread?.id), status: state.thread?.status?.type, queueLength: state.queues.get(queueKey(state.thread?.id))?.messages.length || 0, paused: Boolean(state.queues.get(queueKey(state.thread?.id))?.paused) });
   if (shortcut && message.thread) {
@@ -4556,57 +4658,98 @@ async function send(event, steer = false, action = null) {
   }
   let readyThread;
   const operation = { failed: false, options, selection, ready: new Promise(resolve => { readyThread = resolve; }) };
-  state.sendOperation = operation;
-  state.sending = true; updateBusy();
+  const sameConnection = () => options === state.options && state.connected;
+  const sourceVisible = () => options === state.options && (message.thread ? state.thread?.id === message.thread.id : selection === state.selection);
+  let sendKey, sendTarget = originalDraft, sendRevision = drafts.revision ?? null, expectedDraft = drafts.expected, clearedSelection, consumed = false;
+  const bindSend = () => {
+    sendKey = message.machine + ':' + message.thread.id;
+    composerSends.set(sendKey, operation);
+    if (state.sendOperation === operation) {
+      state.sendOperation = null;
+      state.sending = false;
+    }
+  };
+  if (message.thread) bindSend();
+  else { state.sendOperation = operation; state.sending = true; }
+  updateBusy();
   try {
     if (!action?.skills && promptSkillNames(text).length) {
       const skills = await resolvePromptSkills(text);
-      if (options !== state.options || selection !== state.selection || !state.connected) return;
-      message.input = [...input.filter(part => part.type !== 'skill'), ...skillInputs(text, skills)];
+      if (!sameConnection()) return;
+      message.input = [...input, ...matchingSkillInputs(text, [...skills, ...cachedSkills])];
     }
-    if (!state.thread) {
-      const projectId = projects.selected && identityProvider(projects.selected) === selectedProvider() ? projects.selected : null;
-      const result = await rpc('thread/start', { cwd: $('workspace').value.trim(), historyMode: 'paginated', ...access, ...(projectId ? { projectId } : {}), ...(message.model ? { model: message.model } : {}) });
+    if (!message.thread) {
+      const result = await rpc('thread/start', { provider, cwd, historyMode: 'paginated', ...access, ...(projectId ? { projectId } : {}), ...(message.model ? { model: message.model } : {}) });
+      if (!sameConnection()) return;
+      if (!result.thread.model && typeof result.model === 'string' && identityProvider(result.model) === provider) result.thread.model = result.model;
       rememberNewChatModel(message.machine, message.model);
+      const actualModel = result.thread.model;
+      const catalogModel = actualModel ? state.models.find(model => model.model === actualModel) : undefined;
+      const needsReasoningUpdate = actualModel && (actualModel !== expectedModel
+        || message.effort && catalogModel?.supportedReasoningEfforts && !modelSupportsEffort(catalogModel, message.effort));
+      if (needsReasoningUpdate) {
+        const requestedEffort = message.effort || (explicitDefault ? '' : null);
+        const preference = [
+          draftEffort,
+          localStorage.getItem(modelReasoningKey(message.machine, provider, actualModel)),
+          requestedEffort,
+          localStorage.getItem(reasoningKey(message.machine, provider))
+        ].find(effort => effort === '' || modelSupportsEffort(catalogModel, effort));
+        message.model = catalogModel ? actualModel : defaultModelFor(provider);
+        message.effort = preference ?? '';
+        explicitDefault = preference === '';
+      }
       if (projectId && !result.thread.projectId) result.thread.projectId = projectId;
-      if (originalDraft && api.moveDraft) api.moveDraft(originalDraft, { machine: message.machine, kind: 'composer', threadId: result.thread.id, cwd: result.thread.cwd, projectId: result.thread.projectId || projectId || null });
+      const target = { machine: message.machine, kind: 'composer', threadId: result.thread.id, cwd: result.thread.cwd, projectId: result.thread.projectId || null };
+      if (originalDraft && api.moveDraft) sendRevision = api.moveDraft(originalDraft, target, sendRevision) ?? null;
+      if (firstDraft && sendRevision === null) sendRevision = api.saveDraftIfEmpty(target, firstDraft) ?? null;
       if (!result.thread.preview?.trim()) result.thread.preview = text || 'Image';
       state.newThreads.add(result.thread.id);
       state.owned.add(result.thread.id);
       modes.threads.set(result.thread.id, message.mode === 'plan');
+      if (message.effort || explicitDefault) {
+        result.thread.reasoningEffort = message.effort;
+        rememberReasoning(reasoningKey(message.machine, threadProvider(result.thread), result.thread.id), message.effort);
+      }
       setThread(result.thread);
+      if (needsReasoningUpdate) {
+        $('model').value = message.model;
+        syncComposerAgent();
+        updateEfforts({ draftEffort: message.effort });
+      }
       state.historyView = newHistoryView(result.thread);
       state.threads.unshift(result.thread); renderThreads();
       message.thread = result.thread;
+      sendTarget = drafts.target;
+      expectedDraft = drafts.expected;
+      bindSend(); updateBusy();
       if (delayHours) {
         const name = (text || 'Scheduled image').replace(/\s+/g, ' ').slice(0, 80);
         await rpc('thread/name/set', { threadId: result.thread.id, name });
-        applyName(result.thread.id, name);
+        if (sameConnection()) applyName(result.thread.id, name);
       }
-    } else if (!delayHours && !state.owned.has(state.thread.id)) await ensureWritable(state.thread.id);
+    } else if (!delayHours && !state.owned.has(message.thread.id)) await ensureWritable(message.thread.id);
+    if (!sameConnection()) return;
     const threadId = message.thread.id;
     const checkingIdle = !delayHours && !steer && !shortcut && message.thread.status?.type === 'idle' && activeChecks.get(threadId);
     if (checkingIdle) {
-      const current = () => options === state.options && selection === state.selection && state.connected && state.thread?.id === threadId;
       const becameActive = new Promise(resolve => { checkingIdle.releaseSend = resolve; });
-      try { await Promise.race([checkingIdle.promise, becameActive]); } catch (error) { if (current()) throw error; }
-      if (!current()) return;
-      if (state.active.get(threadId) === checkingIdle.turnId && state.thread.status?.type === 'idle') throw new Error('Could not confirm the previous turn finished. Your draft is ready to send again.');
+      try { await Promise.race([checkingIdle.promise, becameActive]); } catch (error) { if (sameConnection()) throw error; }
+      if (!sameConnection()) return;
+      if (state.active.get(threadId) === checkingIdle.turnId && message.thread.status?.type === 'idle') throw new Error('Could not confirm the previous turn finished. Your draft is ready to send again.');
     }
     readyThread();
-    if (api.mobile && !shortcut) {
-      const target = composerTarget();
-      if (api.draft(target)?.sendUnconfirmed) {
-        if (!window.confirm('The previous send was not confirmed. Have you checked the conversation and want to send this message?')) return;
-        api.saveDraft(target, { sendUnconfirmed: false });
-      }
+    const mobileDraft = api.mobile && !shortcut ? sendTarget : null;
+    const savedMobileDraft = mobileDraft && api.draft(mobileDraft);
+    if (savedMobileDraft?.sendUnconfirmed && (!api.consumeDraft || savedMobileDraft.revision === sendRevision)) {
+      if (!window.confirm('The previous send was not confirmed. Have you checked the conversation and want to send this message?')) return;
     }
     if (shortcut) { await enqueueMessage(message, action.paused); return operation; }
     if (delayHours) {
       await api.scheduleMessage({ ...message, turnSettings: turnSettings(message) }, delayHours);
       trace('send.scheduled', { machine: message.machine, threadId: message.thread.id, delayHours });
-      $('prompt').value = ''; hideSlash(); state.images = []; renderImages(); $('send-time').value = '0';
-      await refreshSchedules().catch(showError);
+      consumed = true;
+      if (options === state.options) await refreshSchedules().catch(threadErrorHandler(threadId));
       return;
     }
     const key = queueKey(threadId);
@@ -4614,27 +4757,32 @@ async function send(event, steer = false, action = null) {
     const pendingEarlier = queue?.messages.length && (!queue.paused || queue.steering || pendingQueueRetry(queue));
     if (!steer && (turnBlocksSend(threadId) || state.dispatching.has(key) || pendingEarlier)) {
       await enqueueMessage(message);
-      if (!shortcut) { $('prompt').value = ''; hideSlash(); state.images = []; renderImages(); }
+      consumed = true;
       return;
     }
-    if (!shortcut && !api.mobile) { $('prompt').value = ''; hideSlash(); state.images = []; renderImages(); }
-    const mobileDraft = api.mobile ? composerTarget() : null;
-    if (mobileDraft) {
-      api.saveDraft(mobileDraft, { ...composerSnapshot(), images, sendUnconfirmed: true });
+    if (!mobileDraft && !shortcut && sourceVisible() && (!api.consumeDraft || drafts.revision === sendRevision)) {
+      clearedSelection = state.selection;
+      $('prompt').value = ''; hideSlash(); state.images = []; renderImages();
     }
+    const markMobileSend = sendUnconfirmed => {
+      if (!mobileDraft) return;
+      if (api.consumeDraft && (api.draft(mobileDraft)?.revision ?? null) !== sendRevision) return;
+      const previous = sendRevision;
+      sendRevision = api.saveDraft(mobileDraft, { text: rawText, images, sendUnconfirmed }) ?? null;
+      if (sourceVisible() && drafts.revision === previous) drafts.revision = sendRevision;
+    };
+    markMobileSend(true);
     const interruptionPause = !steer && !message.review && queue?.interruptionPause;
     const awaitedTurn = queue?.mobileAwaitedTurn;
     let turn;
     try { turn = await submitMessage(message, steer, true); }
     catch (error) {
-      if (mobileDraft && !error.sendUnconfirmed) api.saveDraft(mobileDraft, { sendUnconfirmed: false });
+      if (!error.sendUnconfirmed) markMobileSend(false);
       if (!mobileDraft || !error.queueRequired || steer) throw error;
       await enqueueMessage(message, false, true);
     }
-    if (mobileDraft) api.saveDraft(mobileDraft, { text: '', images: [], sendUnconfirmed: false });
-    if (!shortcut && api.mobile && options === state.options && state.thread?.id === message.thread.id) {
-      $('prompt').value = ''; hideSlash(); state.images = []; renderImages();
-    }
+    if (mobileDraft && !api.consumeDraft) api.saveDraft(mobileDraft, { text: '', images: [], sendUnconfirmed: false });
+    consumed = true;
     if (interruptionPause && ['inProgress', 'completed'].includes(turn?.status) &&
         options === state.options && state.connected && state.queues.get(key) === queue && queue.interruptionPause === interruptionPause) {
       queue.paused = false;
@@ -4645,16 +4793,79 @@ async function send(event, steer = false, action = null) {
   } catch (error) {
     operation.failed = true; state.lastSendFailure = operation;
     trace('send.failed', { machine: message.machine, threadId: message.thread?.id, error: error.message });
+    let failure = error;
     const queue = message.thread && state.queues.get(message.machine + ':' + message.thread.id);
     if (queue?.messages.length && options === state.options) await pauseQueue(queue, 'send-failed').catch(threadErrorHandler(queue.thread.id));
-    if (delayHours) $('send-time').value = String(delayHours);
-    if (!shortcut && options === state.options && selection === state.selection) { if (!$('prompt').value) $('prompt').value = rawText; state.images = images; renderImages(); }
-    if (options === state.options && (message.thread || selection === state.selection)) showError(error, { threadId: message.thread?.id });
+    let recoverToQueue = false;
+    if (firstDraft && message.thread) {
+      try { recoverToQueue = !sendTarget || sendRevision === null || api.draftRevision(sendTarget) !== sendRevision; }
+      catch (draftError) {
+        recoverToQueue = true;
+        trace('draft.revision.failed', { threadId: message.thread.id, error: draftError.message });
+      }
+    }
+    if (recoverToQueue) {
+      const recovery = { ...message, text: rawText, scheduleHours: delayHours };
+      try {
+        await enqueueMessage(recovery, true, true);
+        failure = `${error.message} The draft is in the paused queue. Check the conversation before retrying.`;
+      } catch (saveError) {
+        state.queues.get(sendKey)?.messages.unshift(recovery);
+        failure = `${error.message} The draft is kept in this window. ${saveError.message}`;
+      }
+    }
+    if (!shortcut && sourceVisible()) {
+      if (recoverToQueue) {
+        drafts.target = null;
+        activateComposerDraft();
+      } else if (!api.consumeDraft || drafts.revision === sendRevision) {
+        if (delayHours) $('send-time').value = String(delayHours);
+        if (!$('prompt').value) $('prompt').value = rawText;
+        state.images = images; renderImages();
+      }
+    }
+    if (options === state.options && (message.thread || selection === state.selection)) showError(failure, { threadId: message.thread?.id });
   } finally {
-    if (state.sendOperation === operation) state.sendOperation = null;
+    if (state.sendOperation === operation) {
+      state.sendOperation = null;
+      state.sending = false;
+    }
+    if (composerSends.get(sendKey) === operation) composerSends.delete(sendKey);
     readyThread();
-    state.sending = false; updateBusy();
-    if (options === state.options && selection === state.selection && originalDraft && drafts.target && JSON.stringify(originalDraft) !== JSON.stringify(drafts.target) && saveComposerDraft()) clearDraft(originalDraft);
+    if (consumed && !shortcut) {
+      let cleared = true;
+      if (sendTarget && api.consumeDraft) {
+        try {
+          cleared = api.consumeDraft(sendTarget, sendRevision);
+          if (cleared) cacheDraftIndicator(sendTarget, false);
+        } catch (error) {
+          cleared = false;
+          showError(error, { threadId: message.thread?.id });
+        }
+      }
+      if (!sourceVisible()) {
+        if (!api.consumeDraft) clearDraft(sendTarget, expectedDraft);
+      } else if (!cleared) {
+        drafts.target = null;
+        activateComposerDraft();
+      } else {
+        if (clearedSelection !== state.selection) {
+          $('prompt').value = ''; hideSlash(); state.images = [];
+          if (delayHours) $('send-time').value = '0';
+        }
+        restoreComposerReasoning();
+        if (api.consumeDraft) {
+          drafts.revision = null;
+          drafts.expected = composerExpected(null);
+          drafts.snapshot = $('prompt').value || state.images.length ? null : composerSnapshot();
+          drafts.images = []; drafts.dirty = false;
+        }
+        renderImages();
+      }
+    }
+    if (sourceVisible()) restoreComposerReasoning();
+    updateBusy();
+    if (!api.moveDraft && options === state.options && selection === state.selection && originalDraft && drafts.target && JSON.stringify(originalDraft) !== JSON.stringify(drafts.target) && saveComposerDraft()) clearDraft(originalDraft);
     for (const queue of state.queues.values()) if (queue.machine === accessKey()) flushQueue(queue.thread.id).catch(threadErrorHandler(queue.thread.id));
   }
   return operation;
@@ -4719,7 +4930,7 @@ function showThreadMenu(thread, x, y) {
 function canArchiveConversation(thread) {
   const key = queueKey(thread?.id);
   const queue = state.queues.get(key);
-  return Boolean(thread?.id && state.connected && !state.connecting && !state.sending && !state.commandBusy && !state.loading && !state.pinning.has(thread.id) && !state.active.has(thread.id) && thread.status?.type !== 'active' && !state.dispatching.has(key) && !queue?.messages.length && !queue?.saving && !state.nativeQueues.get(thread.id)?.items.length && !scheduledFor(thread?.id).some(task => task.status === 'pending'));
+  return Boolean(thread?.id && state.connected && !state.connecting && !state.sending && !state.commandBusy && !state.loading && !state.pinning.has(thread.id) && !composerSends.has(key) && !state.active.has(thread.id) && thread.status?.type !== 'active' && !state.dispatching.has(key) && !queue?.messages.length && !queue?.saving && !state.nativeQueues.get(thread.id)?.items.length && !scheduledFor(thread?.id).some(task => task.status === 'pending'));
 }
 async function archiveConversation(thread) {
   if (!canArchiveConversation(thread)) return;
@@ -4745,7 +4956,7 @@ async function archiveConversation(thread) {
 }
 function openMessageEdit(record) {
   const nativeEdit = supportsNativeEdit(state.thread);
-  if (state.sending || state.commandBusy || state.loading || state.offlineHistory === 'cached' || !record.turnId || state.items.get(record.item.id) !== record
+  if (composerSending() || state.commandBusy || state.loading || state.offlineHistory === 'cached' || !record.turnId || state.items.get(record.item.id) !== record
     || (nativeEdit ? record.item.canEdit !== true || conversationReadOnly() : !state.connected)) return;
   const queue = state.queues.get(queueKey(state.thread.id));
   if (state.active.has(state.thread.id) || state.dispatching.has(queueKey(state.thread.id)) || queue?.saving || queueLocked(queue)) { showError('Wait for the running task before editing earlier messages.'); return; }
@@ -4841,7 +5052,7 @@ function closeMessageEdit({ save = false, focus = false, resumeQueue = true } = 
   }
 }
 async function resendMessage(target, text) {
-  if (!target || target.uncertain || state.sending || state.commandBusy || state.loading || target.options !== state.options || target.thread.id !== state.thread?.id) return;
+  if (!target || target.uncertain || composerSending() || state.commandBusy || state.loading || target.options !== state.options || target.thread.id !== state.thread?.id) return;
   const expected = editorDrafts.get(editorDraftKey(target.draftTarget))?.expected;
   const thread = target.thread; const machine = accessKey(); const key = queueKey(thread.id);
   const nativeEdit = supportsNativeEdit(thread);
@@ -4945,13 +5156,64 @@ function openRename() {
   $('conversation-name').value = titleOf(state.contextThread);
   $('rename-dialog').showModal(); $('conversation-name').select();
 }
-function updateEfforts(preferred) {
-  const previous = preferred || $('effort').value;
-  const model = state.models.find(model => model.model === $('model').value);
-  $('effort').replaceChildren(new Option('Default reasoning', ''));
-  for (const entry of model?.supportedReasoningEfforts || []) $('effort').add(new Option(entry.reasoningEffort, entry.reasoningEffort));
-  if (previous && modelUnavailable() && ![...$('effort').options].some(option => option.value === previous)) $('effort').add(new Option(previous, previous, false, false));
-  if ([...$('effort').options].some(option => option.value === previous)) $('effort').value = previous;
+const reasoningKey = (machine, provider, threadId) => 'reasoning:' + JSON.stringify([machine, provider, threadId ?? null]);
+const modelReasoningKey = (machine, provider, model) => 'model-reasoning:' + JSON.stringify([machine, provider, model]);
+function savedModelReasoning(machine, provider, model) {
+  return localStorage.getItem(modelReasoningKey(machine, provider, model)) ?? localStorage.getItem(reasoningKey(machine, provider));
+}
+function composerReasoningModel(provider, selection) {
+  return state.models.find(model => model.model === selection)
+    ?? (selection === defaultModelFor(provider) ? state.models.find(model => model.isDefault && (model.provider || identityProvider(model.model)) === provider) : undefined);
+}
+function modelSupportsEffort(model, effort) {
+  return model?.supportedReasoningEfforts?.some(entry => entry.reasoningEffort === effort) ?? false;
+}
+function rememberReasoning(key, effort) {
+  try { localStorage.setItem(key, effort); }
+  catch (error) { trace('reasoning.save.failed', { error: error.message }); }
+}
+function restoreComposerReasoning() {
+  if ((reasoning.draftBase === null && reasoning.draftEffort === null) || composerSending() || $('prompt').value || state.images.length) return;
+  updateEfforts({ draftEffort: null });
+}
+function updateEfforts({ preferred, draftEffort, preserveDraft = false } = {}) {
+  const control = $('effort');
+  const provider = selectedProvider();
+  const machine = accessKey();
+  const scope = reasoningKey(machine, provider, state.thread?.id);
+  const sameScope = reasoning.scope === scope;
+  let previous = control.value;
+  if (!sameScope) {
+    if (reasoning.scope !== null) reasoning.choices.set(reasoning.scope, reasoning.draftBase ?? previous);
+    reasoning.scope = scope;
+    previous = reasoning.choices.get(scope) ?? '';
+    reasoning.draftBase = null;
+    reasoning.draftEffort = null;
+  }
+  const selectedModel = $('model').value;
+  const model = composerReasoningModel(provider, selectedModel);
+  const modelId = model?.model ?? selectedModel;
+  const sameModel = sameScope && reasoning.model === modelId;
+  reasoning.model = modelId;
+  const saved = state.thread ? localStorage.getItem(scope) : savedModelReasoning(machine, provider, modelId);
+  const unavailable = modelUnavailable();
+  const efforts = ['', ...(model?.supportedReasoningEfforts || []).map(entry => entry.reasoningEffort)];
+  const supported = effort => typeof effort === 'string' && (unavailable || efforts.includes(effort));
+  let choice;
+  if (state.thread) {
+    const base = reasoning.draftBase ?? previous;
+    const hasDraft = Boolean($('prompt').value || state.images.length || composerSending() && reasoning.draftBase !== null);
+    const current = sameScope && preferred == null && hasDraft ? previous : undefined;
+    choice = [draftEffort, current, saved, preferred, base].find(supported) ?? '';
+    reasoning.draftBase = hasDraft && (typeof draftEffort === 'string' || reasoning.draftBase !== null) ? base : null;
+  } else {
+    if (draftEffort !== undefined) reasoning.draftEffort = draftEffort;
+    else if (!sameModel && !preserveDraft) reasoning.draftEffort = null;
+    choice = [reasoning.draftEffort, saved].find(supported) ?? '';
+  }
+  if (!efforts.includes(choice)) efforts.push(choice);
+  control.replaceChildren(...efforts.map(effort => new Option(effort || 'Default reasoning', effort)));
+  control.value = choice;
 }
 async function connect(options) {
   if (state.connecting || state.recovering) return;
@@ -6081,6 +6343,7 @@ function restoreAccess() {
 $('prompt').oninput = () => {
   automaticNewChatModel = null;
   const text = $('prompt').value;
+  restoreComposerReasoning();
   slash.dismissed = null; slash.index = 0; slash.skillOnly = false;
   scheduleComposerDraft();
   cacheDraftIndicator(drafts.target, Boolean(text.trim() || state.images.length));
@@ -6106,6 +6369,14 @@ $('composer').addEventListener('change', event => {
   if (event.target === $('send-time')) {
     if (automaticNewChatModel && !state.thread) automaticNewChatModel.sendTime = event.target.value;
   } else automaticNewChatModel = null;
+  if (event.target === $('effort')) {
+    reasoning.draftBase = null;
+    const machine = accessKey(), provider = selectedProvider(), model = $('model').value;
+    rememberReasoning(reasoningKey(machine, provider), event.target.value);
+    rememberReasoning(modelReasoningKey(machine, provider, composerReasoningModel(provider, model)?.model ?? model), event.target.value);
+    if (state.thread && reasoning.scope !== null) rememberReasoning(reasoning.scope, event.target.value);
+    if (!state.thread) reasoning.draftEffort = event.target.value;
+  }
   saveComposerDraft();
 });
 addEventListener('beforeunload', () => {
@@ -6189,6 +6460,7 @@ $('threads').addEventListener('dragstart', () => releaseThreadPress(threadPress)
 globalThis.addEventListener('blur', () => { releaseThreadPress(threadPress); finishDisclosurePress(disclosurePress); });
 document.addEventListener('pointerdown', event => {
   if (!event.isPrimary || event.button !== 0 || event.ctrlKey || event.target.closest('button, select')) return;
+  if ((openingConversation() || pendingThreadSelection) && $('composer').contains(event.target)) return;
   if (event.target.closest('summary')) {
     if (event.target.closest('#timeline')) {
       finishDisclosurePress(disclosurePress);

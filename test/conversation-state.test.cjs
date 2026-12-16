@@ -6,7 +6,7 @@ const path = require('node:path');
 const { SharedScheduleDatabase } = require('../shared-schedules-host.cjs');
 const { ConversationState } = require('../conversation-state.cjs');
 const { PinStore } = require('../pins.cjs');
-const { DraftStore } = require('../drafts.cjs');
+const { DraftStore, registerDraftIpc } = require('../drafts.cjs');
 const { PreferencesStore } = require('../preferences.cjs');
 const { hash, stateKey } = require('../sync-state.cjs');
 const { mapProjectPath } = require('../path-mapping.js');
@@ -439,7 +439,7 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const project = a.state.captureProject({ id: 'native-project-0', provider: 'codex', name: 'Shared project', roots: [{ path: a.root }] });
   const targetA = { machine, kind: 'composer', cwd: a.root, projectId: project.id, threadId: null };
   const bytes = Buffer.from('Draft attachment content 世界🙂');
-  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, model: 'saved-model', effort: 'high', mode: 'plan', access: 'read-only' });
+  a.drafts.save(targetA, { text: 'Continue this work', images: [{ name: 'preview.png', url: 'data:image/png;base64,' + bytes.toString('base64') }], hours: 24, model: 'saved-model', effort: '', explicitDefault: true, mode: 'plan', access: 'read-only' });
   await a.state.tick(); await b.state.tick();
   assert.deepEqual(b.drafts.list(), []);
   assert.deepEqual(b.calls, []);
@@ -447,14 +447,69 @@ test('shared drafts and image attachments use the receiving computer\'s mapped r
   const targetB = { ...targetA, cwd: b.root, projectId: mapped.id };
   const received = b.drafts.read(targetB);
   assert.equal(received.text, 'Continue this work'); assert.equal(received.target.cwd, b.root); assert.equal(received.target.projectId, mapped.id);
-  assert.equal(received.hours, 24); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, 'high'); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
+  assert.equal(received.hours, 24); assert.equal(received.model, 'saved-model'); assert.equal(received.effort, ''); assert.equal(received.explicitDefault, true); assert.equal(received.mode, 'plan'); assert.equal(received.access, 'read-only');
   assert.deepEqual(Buffer.from(received.images[0].url.split(',')[1], 'base64'), bytes);
   assert.equal(b.drafts.list().some(entry => entry.target.cwd === a.root), false);
+  a.drafts.save(targetA, { effort: 'high', explicitDefault: false, inheritEffort: true });
+  a.state.captureDraft(targetA);
+  await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(targetB).inheritEffort, true);
+  assert.equal(b.drafts.read(targetB).explicitDefault, false);
   a.drafts.clear(targetA); a.state.captureDraft(targetA);
   await a.state.tick(); await b.state.tick();
   assert.equal(b.drafts.read(targetB), null);
   assert.ok(b.calls.every(call => ['fs/readDirectory', 'project/create'].includes(call.method)));
   assert.deepEqual(a.calls, []);
+});
+
+test('different inherited draft efforts sync freely while explicit reasoning edits still conflict', async t => {
+  const { a, b } = fixture(t);
+  const project = a.state.captureProject({ id: 'reasoning-draft-project', provider: 'codex', name: 'Shared project', roots: [{ path: a.root }] });
+  const targetA = { machine, kind: 'composer', cwd: a.root, projectId: project.id };
+  const baseline = { text: 'Shared draft', model: '', effort: 'high', inheritEffort: true, explicitDefault: false };
+  a.drafts.save(targetA, baseline);
+  await a.state.tick(); await b.state.tick();
+  const mapped = await b.state.bind(project.sharedId, b.root);
+  const targetB = { ...targetA, cwd: b.root, projectId: mapped.id };
+  const remoteDraft = () => a.state.catalog('draft', a.state.draftIdentity(targetA).id);
+  assert.equal(remoteDraft().effort, '');
+  assert.equal(b.drafts.read(targetB).inheritEffort, true);
+
+  const ipc = new EventEmitter();
+  ipc.handle = ipc.on;
+  registerDraftIpc(ipc, b.drafts, () => {}, () => {}, (target, stale) => b.state.captureDraft(target, false, stale));
+
+  let typed = baseline;
+  for (const pullBeforeSave of [false, true]) {
+    const baselineOnB = typed;
+    const pushes = a.bridgeCalls.filter(call => call.method === 'state-push').length;
+    a.drafts.save(targetA, { effort: 'low' }); a.state.captureDraft(targetA);
+    await a.state.tick();
+    assert.equal(a.bridgeCalls.filter(call => call.method === 'state-push').length, pushes);
+    if (pullBeforeSave) await b.state.tick();
+
+    typed = { ...baselineOnB, text: pullBeforeSave ? 'Edited after pulling' : 'Edited before pulling' };
+    const save = {};
+    ipc.emit('save-draft', save, targetB, typed, baselineOnB);
+    assert.equal(save.returnValue.value, true);
+    await b.state.tick(); await a.state.tick();
+    assert.deepEqual(b.state.sync.conflicts(), []);
+    assert.equal(a.drafts.read(targetA).text, typed.text);
+    assert.equal(remoteDraft().effort, '');
+  }
+
+  a.drafts.save(targetA, { effort: 'low', inheritEffort: false }); a.state.captureDraft(targetA);
+  await a.state.tick(); await b.state.tick();
+  assert.equal(b.drafts.read(targetB).inheritEffort, false);
+
+  const secondSave = {};
+  ipc.emit('save-draft', secondSave, targetB, { text: 'Another local edit' }, typed);
+  assert.equal(secondSave.returnValue.value, true);
+  await b.state.tick();
+  const [conflict] = b.state.sync.conflicts();
+  assert.equal(conflict.local.text, 'Another local edit');
+  assert.equal(conflict.remote.value.inheritEffort, false);
+  assert.equal(conflict.remote.value.effort, 'low');
 });
 
 test('unmapped projectless composer drafts never reuse a peer computer\'s folder automatically', async t => {

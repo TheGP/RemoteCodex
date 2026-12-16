@@ -3,15 +3,32 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
-const { ScheduleStore } = require('./scheduler.cjs');
+const { ScheduleStore, checkScheduleRetry, scheduleDraftConflict, scheduleDraftSource, retainScheduleIdentity } = require('./scheduler.cjs');
 const { StateDatabase } = require('./sync-state.cjs');
 
 const leaseMs = 60000;
+const schedulePageSize = 500;
+const schedulePageBytes = 4 * 1024 * 1024;
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 200;
 const scope = (machine, threadId) => {
   if (typeof machine !== 'string' || !machine.startsWith('access:') || machine.length > 500 || !validId(threadId)) throw new Error('Invalid conversation.');
   return JSON.stringify([machine, threadId]);
 };
+
+function rememberScheduleDrafts(rows) {
+  return `INSERT INTO schedule_drafts(task_id,machine,thread_id,draft_id,request_hash)
+    SELECT id, machine, thread_id, draft_id, request_hash FROM (
+      SELECT id, machine, thread_id, json_extract(payload,'$.requestHash') AS request_hash,
+        COALESCE(CASE WHEN json_valid(source) THEN
+          CASE WHEN json_extract(source,'$[0]')=machine THEN json_extract(source,'$[#-1]') END
+        END, json_extract(payload,'$.message.draftId')) AS draft_id
+      FROM (SELECT *, CASE WHEN substr(json_extract(payload,'$.sourceId'),1,6)='draft:'
+        THEN substr(json_extract(payload,'$.sourceId'),7) END AS source FROM (${rows}))
+    ) WHERE typeof(draft_id)='text' AND length(draft_id) BETWEEN 1 AND 200
+    ON CONFLICT(task_id) DO UPDATE SET request_hash=excluded.request_hash
+    WHERE schedule_drafts.request_hash IS NULL AND excluded.request_hash IS NOT NULL
+      AND schedule_drafts.draft_id=excluded.draft_id`;
+}
 
 class SharedScheduleDatabase {
   constructor(file) {
@@ -22,10 +39,81 @@ class SharedScheduleDatabase {
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=256; PRAGMA max_page_count=2097152;
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, machine TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL, run_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS due_tasks ON tasks(machine,thread_id,status,run_at);
+      CREATE INDEX IF NOT EXISTS schedule_pending_by_id ON tasks(machine,id,run_at) WHERE status='pending';
+      CREATE TABLE IF NOT EXISTS schedule_list_revision(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+      INSERT OR IGNORE INTO schedule_list_revision VALUES(1,lower(hex(randomblob(16))));
+      ${['INSERT', 'UPDATE', 'DELETE'].map(event => `CREATE TRIGGER IF NOT EXISTS schedule_list_after_${event.toLowerCase()}
+        AFTER ${event} ON tasks BEGIN UPDATE schedule_list_revision SET value=lower(hex(randomblob(16))) WHERE id=1; END;`).join('\n')}
+      CREATE TABLE IF NOT EXISTS schedule_profile_revision(machine TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT OR IGNORE INTO schedule_profile_revision VALUES('',lower(hex(randomblob(16))));
+      ${Object.entries({
+        INSERT: 'SELECT NEW.machine AS machine',
+        UPDATE: 'SELECT NEW.machine AS machine UNION SELECT OLD.machine',
+        DELETE: 'SELECT OLD.machine AS machine'
+      }).map(([event, machines]) => `CREATE TRIGGER IF NOT EXISTS schedule_profile_after_${event.toLowerCase()}
+        AFTER ${event} ON tasks BEGIN
+          INSERT INTO schedule_profile_revision SELECT machine,lower(hex(randomblob(16))) FROM (${machines}) WHERE true
+          ON CONFLICT(machine) DO UPDATE SET value=excluded.value;
+        END;`).join('\n')}
       CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS server_schedule_runners(machine TEXT PRIMARY KEY, owner TEXT NOT NULL);`);
+    this.migrateScheduleDrafts();
     this.state = new StateDatabase(this.db);
+  }
+  migrateScheduleDrafts() {
+    const migrated = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='park_schedule_duplicate'");
+    if (migrated.get()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!migrated.get()) {
+        const rememberNew = rememberScheduleDrafts('SELECT NEW.id AS id, NEW.machine AS machine, NEW.thread_id AS thread_id, NEW.payload AS payload');
+        if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='schedule_drafts'").get()) {
+          this.db.exec(`CREATE TABLE schedule_drafts(task_id TEXT PRIMARY KEY, machine TEXT NOT NULL, thread_id TEXT NOT NULL, draft_id TEXT NOT NULL, request_hash TEXT);
+          CREATE INDEX schedule_drafts_scope ON schedule_drafts(machine,thread_id,draft_id);
+          ${rememberScheduleDrafts(`SELECT id,machine,thread_id,payload FROM tasks UNION ALL
+            SELECT id,json_extract(payload,'$.machine'),json_extract(payload,'$.threadId'),payload FROM tombstones`)};
+          CREATE TRIGGER remember_schedule_draft_update AFTER UPDATE OF payload ON tasks
+            WHEN NOT EXISTS (SELECT 1 FROM schedule_drafts WHERE task_id=NEW.id AND request_hash IS NOT NULL)
+            BEGIN ${rememberNew}; END;`);
+          const legacy = this.db.prepare(`SELECT tasks.payload FROM tasks JOIN schedule_drafts AS draft ON draft.task_id=tasks.id
+            WHERE draft.request_hash IS NULL`);
+          const saveHash = this.db.prepare('UPDATE schedule_drafts SET request_hash=? WHERE task_id=?');
+          for (const { payload } of legacy.iterate()) {
+            const task = retainScheduleIdentity(JSON.parse(payload));
+            if (task.requestHash) saveHash.run(task.requestHash, task.id);
+          }
+        }
+        // Duplicate rows remain readable by their original IDs so legacy outboxes can finish importing.
+        this.db.exec(`DROP TRIGGER IF EXISTS remember_schedule_draft_insert;
+          DROP TRIGGER IF EXISTS reserve_schedule_draft_insert;
+          CREATE TABLE IF NOT EXISTS schedule_duplicates(id TEXT PRIMARY KEY, original_id TEXT NOT NULL);
+          CREATE TRIGGER park_schedule_duplicate AFTER INSERT ON schedule_duplicates BEGIN
+            UPDATE tasks SET status='duplicate',
+              summary=json_set(summary,'$.status','duplicate','$.needsReview',json('true'),'$.duplicateOf',NEW.original_id),
+              payload=json_set(payload,'$.status','duplicate','$.needsReview',json('true'),'$.duplicateOf',NEW.original_id)
+              WHERE id=NEW.id AND status IN ('pending','claimed');
+            DELETE FROM leases WHERE task_id=NEW.id AND EXISTS (SELECT 1 FROM tasks WHERE id=NEW.id AND status='duplicate');
+          END;
+          INSERT INTO schedule_duplicates
+            SELECT id, original_id FROM (
+              SELECT d.task_id AS id, t.status,
+                first_value(d.task_id) OVER (PARTITION BY d.machine,d.thread_id,d.draft_id
+                  ORDER BY CASE WHEN t.status IS NULL OR t.status IN ('sent','sending','unconfirmed','cancelled') THEN 0
+                    WHEN t.status='claimed' THEN 1 ELSE 2 END, t.run_at,d.task_id) AS original_id
+              FROM schedule_drafts d LEFT JOIN tasks t ON t.id=d.task_id
+            ) WHERE id<>original_id AND status IN ('pending','claimed');
+          CREATE TRIGGER reserve_schedule_draft_insert AFTER INSERT ON tasks BEGIN
+            ${rememberNew};
+            INSERT INTO schedule_duplicates(id,original_id)
+              SELECT NEW.id,accepted.task_id FROM schedule_drafts AS inserted JOIN schedule_drafts AS accepted USING (machine,thread_id,draft_id)
+              WHERE inserted.task_id=NEW.id AND accepted.task_id<>NEW.id
+                AND NOT EXISTS (SELECT 1 FROM schedule_duplicates WHERE id=accepted.task_id)
+              ORDER BY accepted.task_id LIMIT 1;
+          END;`);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   close() { this.db.close(); }
   getRunner(machine) {
@@ -43,7 +131,22 @@ class SharedScheduleDatabase {
     if (!validId(owner)) throw new Error('Invalid schedule runner identity.');
     this.db.prepare('DELETE FROM server_schedule_runners WHERE machine=? AND owner=?').run(machine, owner);
   }
-  get(id) { const row = this.db.prepare('SELECT payload FROM tasks WHERE id=? UNION ALL SELECT payload FROM tombstones WHERE id=? LIMIT 1').get(id, id); return row ? JSON.parse(row.payload) : null; }
+  get(id) {
+    const row = this.db.prepare(`SELECT saved.payload, draft.draft_id, draft.request_hash FROM (
+      SELECT payload FROM tasks WHERE id=? UNION ALL SELECT payload FROM tombstones WHERE id=? LIMIT 1
+    ) AS saved LEFT JOIN schedule_drafts AS draft ON draft.task_id=?`).get(id, id, id);
+    if (!row) return null;
+    const task = JSON.parse(row.payload);
+    if (row.draft_id) task.sourceId ??= scheduleDraftSource({ machine: task.machine, draftId: row.draft_id });
+    if (row.request_hash) task.requestHash ??= row.request_hash;
+    return task;
+  }
+  findDraftSchedule(machine, threadId, draftId) {
+    const row = this.db.prepare(`SELECT draft.task_id FROM schedule_drafts AS draft LEFT JOIN tasks ON tasks.id=draft.task_id
+      WHERE draft.machine=? AND draft.thread_id=? AND draft.draft_id=? AND NOT EXISTS (SELECT 1 FROM schedule_duplicates WHERE id=draft.task_id)
+      ORDER BY tasks.id IS NULL,tasks.run_at,draft.task_id LIMIT 1`).get(machine, threadId, draftId);
+    return row ? this.get(row.task_id) : null;
+  }
   put(task, now) {
     const { message, ...summary } = task;
     this.db.prepare(`INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,run_at=excluded.run_at,updated_at=excluded.updated_at,summary=excluded.summary,payload=excluded.payload`)
@@ -63,8 +166,8 @@ class SharedScheduleDatabase {
     this.db.prepare('DELETE FROM leases WHERE expires_at<=?').run(now);
     const expired = this.db.prepare("SELECT payload FROM tasks WHERE status IN ('sent','cancelled') AND json_extract(payload,'$.active') IS NOT 1 AND updated_at<?").all(now - 7 * 86400000);
     for (const row of expired) {
-      const { id, machine, threadId, status, turnId, delivery, runAt, dismissed } = JSON.parse(row.payload);
-      this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES(?,?)').run(id, JSON.stringify({ id, machine, threadId, status, turnId, delivery, runAt, dismissed, active: false, retired: true }));
+      const { id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId } = retainScheduleIdentity(JSON.parse(row.payload));
+      this.db.prepare('INSERT OR IGNORE INTO tombstones VALUES(?,?)').run(id, JSON.stringify({ id, machine, threadId, status, turnId, delivery, runAt, dismissed, requestHash, sourceId, active: false, retired: true }));
       this.db.prepare('DELETE FROM tasks WHERE id=?').run(id);
     }
   }
@@ -108,9 +211,19 @@ class SharedScheduleDatabase {
       return { directory, bytes, complete, measuredAt: new Date(now).toISOString() };
     }
     if (method === 'list') {
-      if (args.machine !== undefined) scope(args.machine, 'schedule-list');
-      return this.db.prepare("SELECT summary FROM tasks WHERE (? IS NULL OR machine=?) ORDER BY CASE WHEN status IN ('sent','cancelled') THEN 1 ELSE 0 END,run_at LIMIT 2000")
-        .all(args.machine ?? null, args.machine ?? null).map(row => JSON.parse(row.summary));
+      return this.list(args, now);
+    }
+    if (method === 'find-draft-schedule') {
+      scope(args.machine, args.threadId);
+      if (!validId(args.draftId)) throw new Error('Invalid schedule draft identity.');
+      const { machine, threadId, draftId, legacyIds } = args;
+      const task = this.findDraftSchedule(machine, threadId, draftId);
+      if (legacyIds === undefined) return task;
+      if (!Array.isArray(legacyIds) || !legacyIds.every(validId)) throw new Error('Invalid legacy schedule identities.');
+      const unidentifiedLegacy = !task && Boolean(this.db.prepare(`SELECT 1 FROM json_each(?) AS legacy
+        LEFT JOIN schedule_drafts AS draft ON draft.task_id=legacy.value AND draft.machine=? AND draft.thread_id=?
+        WHERE draft.task_id IS NULL LIMIT 1`).get(JSON.stringify(legacyIds), machine, threadId));
+      return { task, unidentifiedLegacy };
     }
     if (method === 'create' || method === 'import') {
       const memory = new ScheduleStore(null);
@@ -122,13 +235,16 @@ class SharedScheduleDatabase {
         const thread = source.message?.thread || { id: source.threadId, cwd: source.cwd, name: source.title };
         task = source.message ? memory.enqueue(source.message, 1, now) : memory.add(thread, { prompt: source.prompt, delay_seconds: 1 }, null, now);
         Object.assign(task, { id: source.id, machine: source.machine || 'access:local', runAt: source.runAt, createdAt: source.createdAt || task.createdAt });
+        if (typeof source.requestHash === 'string' && /^[a-f0-9]{64}$/.test(source.requestHash)) task.requestHash = source.requestHash;
         if (task.threadId !== source.threadId || task.message && task.machine !== task.message.machine) throw new Error('Schedule conversation does not match its message.');
       }
       if (args.id !== undefined) { if (!validId(args.id)) throw new Error('Invalid schedule identity.'); task.id = args.id; }
       scope(task.machine, task.threadId);
-      const existing = this.get(task.id);
+      const duplicate = this.db.prepare('SELECT original_id FROM schedule_duplicates WHERE id=?').get(task.id);
+      const existing = this.get(duplicate?.original_id ?? task.id) ?? (task.sourceId && this.findDraftSchedule(task.machine, task.threadId, task.message.draftId));
       if (existing) {
         if (existing.machine !== task.machine || existing.threadId !== task.threadId) throw new Error('This schedule identity belongs to another conversation.');
+        if (method === 'create' || existing.id !== task.id) checkScheduleRetry(existing, task.message, task.requestHash);
         return existing;
       }
       if (this.db.prepare("SELECT count(*) AS total FROM tasks WHERE status IN ('pending','claimed','sending')").get().total >= 1000) throw new Error('Cancel pending tasks before scheduling more.');
@@ -169,7 +285,7 @@ class SharedScheduleDatabase {
       if (task.status === 'cancelled') return task;
       if (task.status !== 'pending') throw new Error('This task is being sent or has already been attempted; check chat history.');
       if (this.db.prepare("SELECT 1 FROM leases WHERE resource=? AND kind='edit'").get(resource)) throw new Error('Close the scheduled editor before cancelling this task.');
-      return this.put({ ...task, status: 'cancelled', message: null }, now);
+      return this.put({ ...retainScheduleIdentity(task), status: 'cancelled', message: null }, now);
     }
     if (method === 'run-now') {
       if (task.machine !== args.machine) throw new Error('Open this scheduled message on its original machine.');
@@ -208,7 +324,10 @@ class SharedScheduleDatabase {
       }
       if (args.status === 'sent' && !validId(args.turnId)) throw new Error('Missing confirmed turn.');
       Object.assign(task, { status: args.status, error: args.status === 'sent' ? null : 'Delivery was not confirmed; check chat history before scheduling again.' });
-      if (args.status === 'sent') Object.assign(task, { message: null, turnId: args.turnId, active: true, needsReview: false, sentAt: new Date(now).toISOString() });
+      if (args.status === 'sent') {
+        retainScheduleIdentity(task);
+        Object.assign(task, { message: null, turnId: args.turnId, active: true, needsReview: false, sentAt: new Date(now).toISOString() });
+      }
       this.put(task, now);
       if (args.status !== 'sent') this.db.prepare('DELETE FROM leases WHERE token=? AND owner=?').run(args.token, owner);
       return task;
@@ -221,11 +340,61 @@ class SharedScheduleDatabase {
     }
     if (method === 'dismiss') {
       if (task.status === 'cancelled' && task.dismissed) return task;
-      if (task.status !== 'unconfirmed' && !(task.status === 'sent' && task.needsReview)) throw new Error('Only uncertain deliveries can be dismissed after checking history.');
+      if (task.status !== 'duplicate' && task.status !== 'unconfirmed' && !(task.status === 'sent' && task.needsReview)) throw new Error('Only uncertain deliveries can be dismissed after checking history.');
       if (this.db.prepare('SELECT 1 FROM leases WHERE resource=?').get(resource)) throw new Error('A computer is still sending or editing this conversation.');
-      return this.put({ ...task, status: 'cancelled', active: false, needsReview: false, dismissed: true, message: null }, now);
+      return this.put({ ...retainScheduleIdentity(task), status: 'cancelled', active: false, needsReview: false, dismissed: true, message: null }, now);
     }
     throw new Error('Unsupported shared schedule operation.');
+  }
+
+  list({ machine, after, due, revision }, now) {
+    if (machine !== undefined || due) scope(machine, 'schedule-list');
+    const paged = after !== undefined;
+    if ((paged && after !== '' && !validId(after)) || (due !== undefined && (due !== true || !paged))) throw new Error('Invalid schedule page.');
+    let listRevision;
+    if (paged && !due) {
+      listRevision = machine === undefined
+        ? this.db.prepare('SELECT value FROM schedule_list_revision WHERE id=1').get().value
+        : this.db.prepare("SELECT value FROM schedule_profile_revision WHERE machine IN (?, '') ORDER BY machine DESC LIMIT 1").get(machine).value;
+    }
+    if (listRevision !== undefined && after === '' && revision === listRevision) return { unchanged: true, revision: listRevision };
+    const filter = machine === undefined ? '' : ' AND machine=?';
+    const scopeArgs = machine === undefined ? [] : [machine];
+    const rows = paged
+      ? this.db.prepare(`SELECT id, machine, thread_id, run_at, status, summary FROM tasks WHERE id>? ${filter}
+          ${due ? "AND status='pending' AND run_at<=?" : ''} ORDER BY id LIMIT ?`)
+        .iterate(after, ...scopeArgs, ...(due ? [now] : []), schedulePageSize + 1)
+      : this.db.prepare(`SELECT id, machine, thread_id, run_at, status, summary FROM tasks WHERE 1=1 ${filter}
+          ORDER BY CASE WHEN status='pending' THEN 0
+            WHEN status IN ('claimed','sending','unconfirmed') OR (status='sent' AND json_extract(summary,'$.active')=1) THEN 1
+            WHEN status='duplicate' THEN 2 ELSE 3 END,run_at,id LIMIT 2000`).iterate(...scopeArgs);
+    const tasks = [];
+    let cursor = null, bytes = 0;
+    for (const row of rows) {
+      if (paged && tasks.length === schedulePageSize) return { tasks, next: cursor, revision: listRevision };
+      let task = JSON.parse(row.summary);
+      if (task.prompt.length > 1024) task.prompt = task.prompt.slice(0, 1024) + '…';
+      if (task.title?.length > 1024) task.title = task.title.slice(0, 1024) + '…';
+      let size = Buffer.byteLength(JSON.stringify(task)) + 1;
+      if (size > schedulePageBytes) {
+        // A legacy import can contain large metadata. Keep its row available for review.
+        task = {
+          id: row.id, machine: row.machine, threadId: row.thread_id, status: row.status,
+          runAt: new Date(row.run_at).toISOString(), prompt: task.prompt, title: task.title,
+          cwd: task.cwd?.length <= 32768 ? task.cwd : null, originDevice: task.originDevice,
+          active: task.active === true, needsReview: task.needsReview === true
+        };
+        size = Buffer.byteLength(JSON.stringify(task)) + 1;
+      }
+      if (bytes + size > schedulePageBytes) {
+        if (!paged) break;
+        return { tasks, next: cursor, revision: listRevision };
+      }
+      bytes += size;
+      tasks.push(task);
+      cursor = row.id;
+    }
+    return paged ? { tasks, next: null, revision: listRevision } : tasks;
   }
 }
 
@@ -248,7 +417,10 @@ function run() {
         request = JSON.parse(line);
         const response = store.request(request.method, request.params, request.owner);
         process.stdout.write(JSON.stringify({ id: request.id, ...response }) + '\n');
-      } catch (error) { process.stdout.write(JSON.stringify({ id: request?.id ?? null, error: error.message }) + '\n'); }
+      } catch (error) {
+        const code = error.code === scheduleDraftConflict ? scheduleDraftConflict : undefined;
+        process.stdout.write(JSON.stringify({ id: request?.id ?? null, error: error.message, code }) + '\n');
+      }
     }
     // A flushed client pipe can still contain megabytes queued inside SSH.
     // Report bytes arriving here so slow uploads retain an inactivity deadline.

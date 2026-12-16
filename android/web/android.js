@@ -14,6 +14,7 @@
   const maxRequestBytes = 1024 * 1024;
   const encoder = new TextEncoder();
   const scheduling = new Map();
+  let scheduleSnapshot, scheduleRead = 0;
   const scheduleJournal = 'android-schedule-requests';
   const scheduleKey = async value => {
     const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
@@ -127,12 +128,17 @@
   };
   const preferences = async () => ({ theme: 'system', startupProjects: {}, ...localPreferences(), ...(await refreshMetadata()).preferences });
   const draftKey = target => JSON.stringify([target.machine, target.kind, target.threadId || [target.cwd, target.projectId], target.itemId ?? null]);
-  const draft = target => read('android-draft:' + draftKey(target), null)?.draft;
+  const draft = target => {
+    const saved = read('android-draft:' + draftKey(target), null)?.draft;
+    if (saved) saved.revision ??= 'legacy';
+    return saved;
+  };
   const saveDraft = (target, patch) => {
     const previous = draft(target);
-    write('android-draft:' + draftKey(target), { target, draft: { images: [], ...previous, ...patch } });
+    const revision = crypto.randomUUID();
+    write('android-draft:' + draftKey(target), { target, draft: { images: [], ...previous, ...patch, revision } });
     write('android-last-draft:' + target.machine, target);
-    return true;
+    return revision;
   };
   const clearDraft = target => {
     localStorage.removeItem('android-draft:' + draftKey(target));
@@ -229,11 +235,24 @@
       return draft(target);
     },
     saveDraft,
+    draftRevision: target => draft(target)?.revision ?? null,
+    saveDraftIfEmpty: (target, patch) => draft(target) ? null : saveDraft(target, patch),
     autosaveDraft: async (target, patch) => saveDraft(target, patch),
     clearDraft,
-    moveDraft: (source, target) => {
+    consumeDraft: (target, revision) => {
+      const saved = draft(target);
+      if (!saved) return true;
+      if (saved.revision !== revision) return false;
+      clearDraft(target);
+      return true;
+    },
+    moveDraft: (source, target, revision) => {
+      if (draftKey(source) === draftKey(target)) return null;
       const previous = draft(source);
-      if (previous) { saveDraft(target, previous); clearDraft(source); }
+      if (!previous || revision !== undefined && (previous.revision !== revision || draft(target))) return null;
+      const moved = saveDraft(target, previous);
+      clearDraft(source);
+      return moved;
     },
     lastDraft: machine => {
       const target = read('android-last-draft:' + machine, null);
@@ -246,28 +265,91 @@
       const next = { ...before };
       if (queue.messages.length) next[queue.key] = queue; else delete next[queue.key];
       write('android-queues', next);
+      const removed = before[queue.key]?.messages.filter(message => !queue.messages.some(saved => saved.draftId === message.draftId));
+      if (removed?.length) {
+        const entries = read(scheduleJournal, []);
+        const retained = entries.filter(entry => !entry.draftId || !removed.some(message => message.draftId === entry.draftId));
+        if (retained.length !== entries.length) write(scheduleJournal, retained);
+      }
     },
-    scheduledTasks: async () => connected ? request('schedules') : [],
+    scheduledTasks: async () => {
+      const target = profile, read = ++scheduleRead;
+      const cached = scheduleSnapshot?.target === target ? scheduleSnapshot : null;
+      if (!connected) return [];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const tasks = [];
+        let after = '', revision;
+        while (connected && target === profile && read === scheduleRead) {
+          const page = await request('schedules', { after, revision: cached?.revision });
+          if (!connected || target !== profile || read !== scheduleRead) return null;
+          if (Array.isArray(page)) return page;
+          if (page.unchanged) return cached.tasks;
+          if (after && revision !== page.revision) break;
+          revision = page.revision;
+          tasks.push(...page.tasks);
+          if (page.next === null) {
+            scheduleSnapshot = { target, revision, tasks };
+            return tasks;
+          }
+          after = page.next;
+        }
+      }
+      return null;
+    },
     scheduleMessage: async (message, hours) => {
       const target = profile;
+      const draftId = typeof message.draftId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(message.draftId) ? message.draftId : null;
       const identity = JSON.stringify([target.machine, message.thread.id, hours, message.input, message.turnSettings]);
       const key = await scheduleKey(identity);
       if (!connected || profile !== target) throw new Error('Reconnect before scheduling this message.');
-      if (scheduling.has(key)) return scheduling.get(key);
-      const pending = read(scheduleJournal, []);
-      const known = pending.find(entry => entry.key === key || entry.key === identity);
-      const id = known?.id || crypto.randomUUID();
-      const forget = () => {
-        const entries = read(scheduleJournal, []);
-        if (entries.some(entry => entry.id === id)) write(scheduleJournal, entries.filter(entry => entry.id !== id));
-      };
-      const task = request('scheduleCreate', { message, hours, id }, undefined, () => {
-        if (!known) write(scheduleJournal, [...pending, { key, id }]);
-      }).then(result => { forget(); return result; }, error => {
-        if (!known && error.requestNotSent) forget();
-        throw error;
-      }).finally(() => scheduling.delete(key));
-      scheduling.set(key, task);
+      const inFlight = draftId ? `${draftId}:${key}` : key;
+      if (scheduling.has(inFlight)) return scheduling.get(inFlight);
+      const task = (async () => {
+        const pending = read(scheduleJournal, []);
+        const legacy = pending.find(entry => !entry.draftId && (entry.key === key || entry.key === identity));
+        let known = draftId ? pending.find(entry => entry.draftId === draftId) : legacy;
+        if (draftId && message.scheduleHours && !known && !legacy && !target.scheduleDraftMatching) {
+          throw new Error('Update the Android companion to check the earlier schedule before retrying. Your draft was kept.');
+        }
+        if (!known && draftId && legacy) {
+          const saved = await request('scheduleIdentity', { id: legacy.id, threadId: message.thread.id, draftId }).catch(error => {
+            if (error.message === 'Unsupported mobile operation.') return null;
+            throw error;
+          });
+          if (!connected || profile !== target) throw new Error('Reconnect before scheduling this message.');
+          if (saved?.matches) known = legacy;
+          if (saved?.matches == null && !window.confirm('An older matching schedule may already exist. Create a separate schedule for this draft?')) {
+            throw new Error('Check Scheduled messages or conversation history for the earlier request. Your draft was kept.');
+          }
+        }
+        const id = known?.id || draftId || crypto.randomUUID();
+        const forget = () => {
+          const entries = read(scheduleJournal, []);
+          if (entries.some(entry => entry.id === id)) write(scheduleJournal, entries.filter(entry => entry.id !== id));
+        };
+        const result = await request('scheduleCreate', { message, hours, id }, undefined, () => {
+          const entries = read(scheduleJournal, []);
+          if (!known && !draftId) write(scheduleJournal, [...entries, { key, id }]);
+          if (known && draftId && !known.draftId) {
+            write(scheduleJournal, entries.map(entry => entry.id === id ? { ...entry, draftId } : entry));
+          }
+        }).catch(error => {
+          if (!known && error.requestNotSent) forget();
+          throw error;
+        });
+        if (draftId && result.status) {
+          const payload = JSON.stringify([message.input, message.turnSettings]);
+          const text = message.input.length === 1 && message.input[0]?.type === 'text' && message.input[0].text;
+          const matches = result.message && JSON.stringify([result.message.input, result.message.turnSettings]) === payload ||
+            result.requestHash && result.requestHash === await scheduleKey(payload) ||
+            !result.message && !result.requestHash && typeof text === 'string' && result.prompt === text.trim();
+          if (!matches) throw new Error('A schedule already exists for this draft. Check Scheduled messages or conversation history. Your current changes were kept.');
+        }
+        const queue = draftId && read('android-queues', {})[`${target.machine}:${message.thread.id}`];
+        if (!known || !queue?.messages.some(entry => entry.draftId === draftId)) forget();
+        return result;
+      })().finally(() => scheduling.delete(inFlight));
+      scheduling.set(inFlight, task);
       return task;
     },
     scheduledTask: (id, token) => request('scheduleGet', { id, token }),

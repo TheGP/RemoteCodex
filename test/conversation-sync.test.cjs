@@ -135,6 +135,59 @@ test('concurrent draft edits preserve both versions until an explicit local or r
   assert.equal(b.local.get(key).text, 'Keep computer A'); assert.equal(b.sync.pending(), false);
 });
 
+test('older inherited effort values compare equal without rewriting the shared draft', async t => {
+  const { a, b } = fixture(t), id = 'inherited-draft';
+  const legacy = { ...draft('Shared draft'), effort: 'low', inheritEffort: true };
+  const [original] = a.database.request('state-push', { operations: [operation('draft', id, legacy)] }, 'computer-a').result;
+
+  b.edit('draft', id, { ...legacy, effort: 'high' }, true);
+  await b.sync.tick();
+  assert.deepEqual(b.sync.conflicts(), []);
+  b.edit('draft', id, { ...legacy, effort: 'high' });
+  assert.equal(b.sync.pending(), false);
+  assert.equal(a.database.request('state-get', { kind: 'draft', machine, id }, 'computer-a').result.revision, original.revision);
+
+  const edited = { ...legacy, text: 'New draft text' };
+  b.edit('draft', id, edited);
+  const [queued] = b.sync.state.pending;
+  b.edit('draft', id, { ...edited, effort: 'high' });
+  assert.deepEqual(b.sync.state.pending, [queued]);
+  await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(a.local.get(stateKey('draft', machine, id)), { ...edited, effort: '' });
+});
+
+test('restart skips unsent inherited-only writes and preserves real edits and sent operations', async t => {
+  const { a, b } = fixture(t);
+  const baseline = { ...draft('Shared draft'), inheritEffort: true };
+  const noEdit = 'legacy-inherited-only', edited = 'legacy-text-edit', sent = 'legacy-sent';
+  for (const id of [noEdit, edited, sent]) a.edit('draft', id, baseline);
+  await a.sync.tick(); await b.sync.tick();
+
+  const addOldWrite = (id, value) => {
+    const key = stateKey('draft', machine, id);
+    const op = { ...operation('draft', id, value, 'queued-' + id, a.sync.state.entries[key].revision), key };
+    a.sync.state.pending.push(op);
+    return op;
+  };
+  addOldWrite(noEdit, { ...baseline, effort: 'low' });
+  addOldWrite(edited, { ...baseline, effort: 'low', text: 'Real queued edit' });
+  const sentWrite = addOldWrite(sent, { ...baseline, effort: 'low' });
+  sentWrite.sent = true;
+  a.sync.savePending();
+
+  a.restart();
+  a.sync.load();
+  assert.deepEqual(a.sync.state.pending.map(op => [op.id, op.value.effort]), [[edited, ''], [sent, 'low']]);
+  assert.equal(a.sync.state.pending[1].opId, sentWrite.opId);
+
+  await a.sync.tick();
+  b.edit('draft', noEdit, { ...baseline, text: 'Edited before pulling again' });
+  await b.sync.tick(); await a.sync.tick();
+  assert.deepEqual(b.sync.conflicts(), []);
+  assert.equal(a.local.get(stateKey('draft', machine, noEdit)).text, 'Edited before pulling again');
+  assert.equal(a.local.get(stateKey('draft', machine, edited)).text, 'Real queued edit');
+});
+
 test('a stale draft clear cannot erase a newer remote draft without explicit conflict resolution', async t => {
   const { a, b } = fixture(t), key = stateKey('draft', machine, 'chat-a');
   a.edit('draft', 'chat-a', draft('Original text')); await a.sync.tick(); await b.sync.tick();

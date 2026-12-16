@@ -35,6 +35,27 @@ test('storage details report the selected folder and its file sizes without foll
   assert.equal(info.measuredAt, new Date(now).toISOString());
 });
 
+test('schedule revisions track only the selected profile while the global revision tracks both', t => {
+  const f = fixture(t);
+  const scoped = { machine, after: '' };
+  const empty = f.a('list', scoped);
+  f.create('other', 'other-chat', 'access:other-host:22');
+  assert.deepEqual(f.b('list', { ...scoped, revision: empty.revision }), { unchanged: true, revision: empty.revision });
+
+  const task = f.create();
+  const first = f.a('list', scoped);
+  const all = f.a('list', { after: '' });
+  assert.notEqual(first.revision, empty.revision);
+  f.b('cancel', { id: 'other' });
+  assert.deepEqual(f.a('list', { ...scoped, revision: first.revision }), { unchanged: true, revision: first.revision });
+  assert.notEqual(f.a('list', { after: '', revision: all.revision }).revision, all.revision);
+
+  f.b('cancel', { id: task.id });
+  const changed = f.a('list', { ...scoped, revision: first.revision });
+  assert.notEqual(changed.revision, first.revision);
+  assert.equal(changed.tasks[0].status, 'cancelled');
+});
+
 test('shared schedules are durable across SQLite connections and only one computer claims a due task', t => {
   const f = fixture(t), task = f.create();
   const hello = f.first.request('hello', {}, 'computer-a', now);
@@ -265,6 +286,111 @@ test('cancelled imported task tombstones survive cleanup and stale migration ret
   assert.equal(f.b('cancel', { id: original.id }, later + 2).retired, true);
   assert.equal(f.b('claim', { id: original.id }, later + 3), null);
   assert.deepEqual(f.a('list', {}, later + 4), []);
+});
+
+test('mobile create replays preserve the accepted content after a task is retired', t => {
+  const f = fixture(t), draft = message(), original = f.create();
+  const request = { id: original.id, message: draft, hours: 1 };
+  const edited = { ...request, message: message(draft.thread.id, 'Edit after acceptance') };
+  assert.throws(() => f.a('create', edited), /already exists for this draft/);
+  f.b('cancel', { id: original.id }, now + 1);
+  const later = due + 8 * 86400000;
+  assert.equal(f.a('create', request, later).retired, true);
+  assert.throws(() => f.a('create', edited, later), /already exists for this draft/);
+  assert.deepEqual(f.a('list', {}, later), []);
+});
+
+test('a replay finds the original draft after an older helper clears and retires its schedule', t => {
+  const f = fixture(t), draft = { ...message(), draftId: 'mobile-draft' };
+  const original = f.a('create', { id: 'legacy-task-id', message: draft, hours: 1 });
+  const { sourceId, requestHash, message: _message, ...legacyTask } = original;
+  const cancelled = { ...legacyTask, status: 'cancelled', message: null };
+  f.first.put(cancelled, now + 1);
+  const { id, machine, threadId, status, runAt } = cancelled;
+  f.first.db.prepare('INSERT INTO tombstones VALUES(?,?)').run(id, JSON.stringify({ id, machine, threadId, status, runAt, active: false, retired: true }));
+  f.first.db.prepare('DELETE FROM tasks WHERE id=?').run(id);
+
+  const replay = { id: draft.draftId, message: draft, hours: 1 };
+  const saved = f.b('create', replay);
+  assert.equal(saved.id, original.id);
+  assert.equal(saved.retired, true);
+  assert.equal(saved.sourceId, sourceId);
+  assert.equal(saved.requestHash, requestHash);
+  assert.throws(() => f.b('create', { ...replay, message: { ...draft, input: [{ type: 'text', text: 'Changed' }] } }), /already exists for this draft/);
+  assert.deepEqual(f.b('list'), []);
+});
+
+test('draft identity migration indexes existing live messages and legacy tombstones', t => {
+  const f = fixture(t);
+  f.first.db.exec('DROP TRIGGER reserve_schedule_draft_insert; DROP TRIGGER park_schedule_duplicate; DROP TABLE schedule_duplicates; DROP TRIGGER remember_schedule_draft_update; DROP TABLE schedule_drafts;');
+  const draft = { ...message(), draftId: 'unindexed-live-draft' };
+  const { sourceId, requestHash, ...olderTask } = new ScheduleStore().enqueue(draft, 1, now);
+  f.first.put(olderTask, now);
+  const retired = { id: 'old-receipt', machine, threadId: draft.thread.id, status: 'cancelled', runAt: olderTask.runAt, retired: true,
+    sourceId: `draft:${JSON.stringify([machine, null, 'retired-draft'])}`, requestHash };
+  f.first.db.prepare('INSERT INTO tombstones VALUES(?,?)').run(retired.id, JSON.stringify(retired));
+
+  const upgraded = new SharedScheduleDatabase(f.file);
+  t.after(() => upgraded.close());
+  assert.equal(upgraded.findDraftSchedule(machine, draft.thread.id, draft.draftId).id, olderTask.id);
+  f.first.put({ ...olderTask, status: 'cancelled', message: null }, now + 1);
+  assert.equal(upgraded.findDraftSchedule(machine, draft.thread.id, draft.draftId).requestHash, requestHash);
+  assert.deepEqual(upgraded.findDraftSchedule(machine, draft.thread.id, 'retired-draft'), retired);
+  assert.equal(upgraded.findDraftSchedule(machine, 'other-chat', 'retired-draft'), null);
+});
+
+test('desktop imports reuse the accepted mobile schedule and SQLite holds legacy duplicate writes for review', t => {
+  const f = fixture(t), draft = { ...message(), draftId: 'one-draft' };
+  const original = f.a('create', { id: 'mobile-task', message: draft, hours: 1 });
+  const outbox = new ScheduleStore().enqueue(draft, 1, now);
+  assert.equal(f.b('import', { task: outbox }).id, original.id);
+  const changedDraft = { ...draft, text: 'Different', input: [{ type: 'text', text: 'Different' }] };
+  const changedOutbox = new ScheduleStore().enqueue(changedDraft, 1, now);
+  assert.throws(() => f.b('import', { task: changedOutbox }), { code: 'SCHEDULE_DRAFT_CONFLICT' });
+  const { sourceId, requestHash, ...legacy } = outbox;
+  f.second.put(legacy, now);
+  assert.equal(f.second.get(legacy.id).status, 'duplicate');
+  assert.deepEqual(f.a('list').filter(task => task.status === 'pending').map(task => task.id), [original.id]);
+  assert.equal(f.b('claim', { id: legacy.id }, due), null);
+  assert.equal(f.a('dismiss', { id: legacy.id }, due).dismissed, true);
+
+  f.a('cancel', { id: original.id });
+  const later = now + 8 * 86400000;
+  assert.equal(f.b('import', { task: outbox }, later).retired, true);
+  f.second.put({ ...legacy, id: 'another-legacy-id' }, later);
+  assert.equal(f.second.get('another-legacy-id').status, 'duplicate');
+  assert.deepEqual(f.b('list', {}, later).filter(task => task.status === 'pending'), []);
+});
+
+test('upgrading two pending copies keeps one delivery and preserves the other message for review', t => {
+  const f = fixture(t);
+  f.first.db.exec('DROP TRIGGER reserve_schedule_draft_insert; DROP TRIGGER park_schedule_duplicate; DROP TABLE schedule_duplicates;');
+  const draft = { ...message(), draftId: 'already-duplicated' };
+  for (const [id, text] of [['first', 'Original'], ['second', 'Edited copy']]) {
+    const task = new ScheduleStore().enqueue({ ...draft, text, input: [{ type: 'text', text }] }, 1, now);
+    f.first.put({ ...task, id }, now);
+    f.first.db.prepare('INSERT INTO schedule_drafts VALUES(?,?,?,?,?)').run(id, machine, draft.thread.id, draft.draftId, task.requestHash);
+  }
+  const upgraded = new SharedScheduleDatabase(f.file);
+  t.after(() => upgraded.close());
+  const held = upgraded.get('second');
+  assert.equal(held.duplicateOf, 'first');
+  assert.equal(held.message.text, 'Edited copy');
+  assert.equal(f.a('claim', { id: held.id }, due), null);
+  assert.ok(f.a('claim', { id: 'first' }, due)?.token);
+});
+
+test('a legacy schedule with erased content reports its confirmed delivery and keeps the retry draft', t => {
+  const f = fixture(t), draft = { ...message(), draftId: 'old-unverified-draft' };
+  draft.input.push({ type: 'skill', name: 'review', path: '/test/SKILL.md' });
+  const { sourceId, requestHash, ...legacy } = new ScheduleStore().enqueue(draft, 1, now);
+  f.first.put(legacy, now);
+  f.first.put({ ...legacy, status: 'sent', message: null, turnId: 'old-turn' }, due);
+
+  const request = { id: draft.draftId, message: draft, hours: 1 };
+  assert.throws(() => f.b('create', request, due), /original schedule was sent.*retry could not be verified.*changes were kept/);
+  assert.equal(f.second.findDraftSchedule(machine, draft.thread.id, draft.draftId).turnId, 'old-turn');
+  assert.deepEqual(f.b('list', {}, due).map(task => task.id), [legacy.id]);
 });
 
 test('dismissal refuses pending and connected active deliveries, then releases only an expired reviewed run', t => {
